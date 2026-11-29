@@ -609,3 +609,70 @@ describe('quit plan', () => {
     for (const session of ['starting', 'running', 'ending'] as const) expect(quitPlan({ ...base, session })).toBe('confirm');
   });
 });
+
+test('the participant shortcut follows only the current workshop and its live participant listener', async () => {
+  const { rt, svc } = await setup({ seedNames: false });
+  const workshop = await rt.workshops.create({ title: 'Lantern Gear Lab', date: '2026-10-30' });
+  const other = await rt.workshops.create({ title: 'Papercraft Telescopes', date: '2026-10-30' });
+  try {
+    await svc.show(workshop.id);
+    expect(svc.participantShortcutUrl(workshop.id)).toBeNull();
+
+    rt.fake.failNextTunnel('no-internet');
+    expect(await svc.start()).toEqual({ ok: true });
+    expect(svc.participantShortcutUrl(workshop.id)).toBeNull();
+
+    expect(await svc.retry()).toEqual({ ok: true });
+    const { service, tunnel } = rt.status.get();
+    if (service.state !== 'running' || tunnel.state !== 'online') throw new Error('Expected the running fixture');
+    expect(svc.participantShortcutUrl(workshop.id)).toBe(tunnel.url + '/check-in');
+
+    const first = 'https://check-in.example.org/lantern-lab';
+    const next = 'https://check-in.example.org/s/lantern-lab';
+    const setBase = (url: string) => {
+      rt.fake.setTunnel({ state: 'online', url });
+      rt.fake.setService({ ...service, participantOrigin: url });
+    };
+    setBase(first);
+    expect(svc.participantShortcutUrl(workshop.id)).toBe(first + '/');
+
+    rt.fake.setTunnel({ state: 'online', url: next });
+    expect(svc.participantShortcutUrl(workshop.id)).toBeNull();
+    rt.fake.setService({ ...service, participantOrigin: next });
+    expect(svc.participantShortcutUrl(workshop.id)).toBe(next + '/');
+
+    for (const invalid of [
+      'broken',
+      'http://check-in.example.org/lantern-lab',
+      'https://127.0.0.1/lantern-lab',
+      'https://localhost/lantern-lab',
+      'https://check-in.example.org@organiser.example.net/lantern-lab',
+      first + '?',
+      first + '#',
+      first + '?code=example',
+      first + '#v=1&code=example',
+      'https://check-in.example.org/other/../lantern-lab',
+      'https://check-in.example.org/api/roster',
+      'https://check-in.example.org/pair',
+    ]) {
+      setBase(invalid);
+      expect(svc.participantShortcutUrl(workshop.id)).toBeNull();
+    }
+    const organiserOrigin = 'https://organiser.example.org';
+    rt.fake.setTunnel({ state: 'online', url: organiserOrigin });
+    rt.fake.setService({ ...service, organiserUrl: organiserOrigin, participantOrigin: organiserOrigin });
+    expect(svc.participantShortcutUrl(workshop.id)).toBeNull();
+
+    setBase(next + '/');
+    expect(svc.participantShortcutUrl(workshop.id)).toBe(next + '/');
+    await svc.show(other.id);
+    expect(svc.participantShortcutUrl(workshop.id)).toBeNull();
+    expect(svc.participantShortcutUrl(other.id)).toBeNull();
+    await svc.show(workshop.id);
+    expect(svc.participantShortcutUrl(workshop.id)).toBe(next + '/');
+    expect((await svc.end()).ok).toBe(true);
+    expect(svc.participantShortcutUrl(workshop.id)).toBeNull();
+  } finally {
+    svc.dispose();
+  }
+});
