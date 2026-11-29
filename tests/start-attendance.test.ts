@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {serviceTestEnv,removeTempDir,removeLink} from './service-spawn';
+import {socketFixtureDir} from './socket-fixture.ts';
 const windows=process.platform==='win32';
 // Runs the real non-preview entry point (bun run start) against a private temporary folder: fictional data only.
 const entry=resolve(import.meta.dir,'../server/start-attendance.ts');
@@ -79,7 +80,7 @@ test('startup refuses a linked register folder or file, and register files other
 },30000);
 
 test.skipIf(process.platform==='win32')('desktop mode: the participant listener is a Unix socket in a private folder; no participant TCP port; unsafe socket paths are refused',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'attendance-sock-'));
+ const dir=socketFixtureDir('aw-sock-','run-000000/taken.sock');
  const port=43000+Math.floor(Math.random()*2000);const local=`http://127.0.0.1:${port}`;
  writeFileSync(join(dir,'service.json'),JSON.stringify({origin:local,users:{}}));
  const run=mkdtempSync(join(dir,'run-'));

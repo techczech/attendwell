@@ -1,6 +1,5 @@
 import {test,expect,afterEach} from 'bun:test';
-import {mkdtempSync,rmSync,writeFileSync,mkdirSync,existsSync,statSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {rmSync,writeFileSync,mkdirSync,existsSync,statSync} from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
@@ -12,6 +11,7 @@ import {PidFile} from '../runtime/process-control.ts';
 import {fakeHost,until,secretsOf,simulatedAcl,SIM_KEY,SIM_WINDOWS,type FakeChild,type FakeHost} from './fakes.ts';
 import {createParticipantTls,participantTlsPem} from '../runtime/participant-tls.ts';
 import {PROBE_ANSWER} from '../runtime/participant-gateway.ts';
+import {bindFixture,socketFixtureDir} from '../../tests/socket-fixture.ts';
 
 const dirs:string[]=[];
 const servers=new Set<http.Server>();
@@ -23,6 +23,7 @@ const ONLINE=(url:string)=>(c:FakeChild)=>setImmediate(()=>{c.err(`INF |  ${url}
 // given, so requests through the runtime's real gateway can be checked. `reached` counts requests per child.
 const reached=new Map<number,number>();
 const listeners=new Map<number,http.Server>();
+const listenerReady=new WeakMap<FakeChild,Promise<void>>();
 // On the TCP path the fake register serves HTTPS with the key and certificate it was given, like the real one.
 const pemOf=(label:string,b64:string)=>`-----BEGIN ${label}-----\n${b64.replace(/(.{64})/g,'$1\n')}\n-----END ${label}-----\n`;
 function participantListener(c:FakeChild){
@@ -32,7 +33,10 @@ function participantListener(c:FakeChild){
  const handler:http.RequestListener=(req,res)=>{reached.set(c.pid,(reached.get(c.pid)??0)+1);res.writeHead(200,{'Content-Type':'text/plain'});res.end(`register ${c.pid} host=${req.headers.host}`);};
  const srv=socket?http.createServer(handler):https.createServer({key:pemOf('PRIVATE KEY',key!),cert:pemOf('CERTIFICATE',cert!)},handler);
  servers.add(srv);listeners.set(c.pid,srv);
- if(socket)srv.listen(socket);else srv.listen({port,host:'127.0.0.1'});
+ const ready=bindFixture(srv,socket?{path:socket}:{port,host:'127.0.0.1'});
+ listenerReady.set(c,ready);
+ // Startup can be cancelled before the probe awaits this promise.
+ void ready.catch(()=>{});
  c.once('exit',()=>{srv.closeAllConnections();srv.close();servers.delete(srv);});
 }
 function viaGateway(port:number,p:string):Promise<{status:number;body:string}>{
@@ -45,7 +49,7 @@ function viaGateway(port:number,p:string):Promise<{status:number;body:string}>{
 type Res=ReturnType<typeof resourcePaths>;
 type SetupOpts={fetch?:typeof fetch;settings?:RuntimeSettings;transport?:'auto'|'tcp-tls';tunnel?:(c:FakeChild,n:number)=>void;healthy?:()=>boolean;before?:(o:{dataRoot:string;runDir:string;host:FakeHost;res:Res})=>void};
 function setup(o:SetupOpts={}){
- const root=mkdtempSync(path.join(tmpdir(),'attendwell-rt-'));dirs.push(root);
+ const root=socketFixtureDir('aw-rt-','data/run/p-000000000000.sock');dirs.push(root);
  const resourcesRoot=path.join(root,'resources');const res=resourcePaths(resourcesRoot,SIM_KEY);
  for(const f of [res.sidecar,res.cloudflared]){mkdirSync(path.dirname(f),{recursive:true});writeFileSync(f,'');}
  const dataRoot=path.join(root,'data');
@@ -58,7 +62,12 @@ function setup(o:SetupOpts={}){
  const sidecars=()=>host.children.filter(c=>c.req.command===res.sidecar);
  const tunnelsList=()=>host.children.filter(c=>c.req.command===res.cloudflared);
  const rt=createRuntime({dataRoot,resourcesRoot,sidecar:res.sidecar,cloudflared:res.cloudflared,assets:res.assets,...simulatedAcl(),settings:o.settings??{tunnel:{mode:'quick'}},host,...(o.transport?{participantTransport:o.transport}:{}),countAttended:()=>0,...(o.fetch?{connectionFetch:o.fetch,connectionTimeoutMs:300}:{}),
-  serviceProbe:async()=>{const c=sidecars().at(-1);return !!c&&!c.done&&(o.healthy?.()??true);},serviceBackoffMs:[5,5,5],tunnelBackoffMs:[5]});
+  serviceProbe:async()=>{
+   const c=sidecars().at(-1);
+   if(!c||c.done)return false;
+   await listenerReady.get(c);
+   return !c.done&&(o.healthy?.()??true);
+  },serviceBackoffMs:[5,5,5],tunnelBackoffMs:[5]});
  const snaps:RuntimeSnapshot[]=[];rt.status.on('change',(s:RuntimeSnapshot)=>snaps.push(s));
  const gatewayPort=()=>Number(/:(\d+)$/.exec(tunnelsList()[0].req.args.at(-1)!)![1]);
  return {rt,host,res,sidecars,tunnelsList,snaps,dataRoot,gatewayPort};

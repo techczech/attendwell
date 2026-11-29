@@ -1,5 +1,7 @@
 // Shared by the tests that start the real register service (server/start-attendance.ts) as a child process.
-import {mkdirSync,rmSync,unlinkSync,rmdirSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,rmSync,unlinkSync,rmdirSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {socketFixtureDir} from './socket-fixture.ts';
 import {join} from 'node:path';
 import {createParticipantTls,participantTlsSecrets,pinnedStatus} from '../desktop/runtime/participant-tls.ts';
 
@@ -18,9 +20,15 @@ export function serviceTestEnv(extra:Record<string,string>={}):Record<string,str
 // socket in a private folder; Windows loopback TCP serving HTTPS with a certificate made for this start, which only a
 // client pinned to it reaches. `secrets` joins the organiser key on standard input; `status` asks the listener.
 export type ParticipantTransport={env:Record<string,string>;secrets:Record<string,string>;upstream:{socketPath:string}|{port:number;fingerprint:string};status:(path:string,host:string)=>Promise<number>};
+// ATTENDWELL_TEST_PARTICIPANT_TRANSPORT=tcp-tls runs the Windows path on another computer.
+const participantUsesSocket=()=>process.platform!=='win32'&&process.env.ATTENDWELL_TEST_PARTICIPANT_TRANSPORT!=='tcp-tls';
+
+export function participantFixtureDir(prefix:string):string{
+ return participantUsesSocket()?socketFixtureDir(prefix,'run/p.sock'):mkdtempSync(join(tmpdir(),prefix));
+}
+
 export function participantTransport(dir:string,port:number):ParticipantTransport{
- // ATTENDWELL_TEST_PARTICIPANT_TRANSPORT=tcp-tls runs the Windows path on another computer.
- if(process.platform!=='win32'&&process.env.ATTENDWELL_TEST_PARTICIPANT_TRANSPORT!=='tcp-tls'){
+ if(participantUsesSocket()){
   mkdirSync(join(dir,'run'),{mode:0o700});const socket=join(dir,'run','p.sock');
   return {env:{ATTENDANCE_PARTICIPANT_SOCKET:socket},secrets:{},upstream:{socketPath:socket},
    status:async(path,host)=>(await fetch(`http://${host}${path}`,{unix:socket,headers:{Host:host}} as RequestInit)).status};

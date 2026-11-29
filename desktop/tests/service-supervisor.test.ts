@@ -8,6 +8,7 @@ import {createParticipantTls} from '../runtime/participant-tls.ts';
 import {X509Certificate,createPrivateKey} from 'node:crypto';
 import {fakeHost,until,secretsOf,type FakeChild} from './fakes.ts';
 import type {Upstream} from '../runtime/participant-gateway.ts';
+import {bindFixture,socketFixtureDir} from '../../tests/socket-fixture.ts';
 
 const dirs:string[]=[];
 afterEach(()=>{for(const d of dirs.splice(0))rmSync(d,{recursive:true,force:true});});
@@ -110,24 +111,35 @@ test('the gateway is switched off before any signal is sent, and synchronously w
 
 // A Unix socket path cannot be served on Windows; its counterpart there is the 'Windows path' test below.
 test.skipIf(process.platform==='win32')('macOS: each register gets a fresh Unix socket in the private folder, no TCP participant port, removed after exit',async()=>{
- const base=mkdtempSync(path.join(tmpdir(),'attendwell-sock-'));dirs.push(base);
+ const base=socketFixtureDir('aw-sup-','run/p-000000000000.sock');dirs.push(base);
  const sockDir=path.join(base,'run');mkdirSync(sockDir,{mode:0o700});
  const servers:net.Server[]=[];
+ let ready:Promise<void>;
  // The fake register listens on the socket it was given, like the real one, and leaves the file behind (as a crash would).
- const {sup,launch,host}=setup(c=>{const p=c.req.env.ATTENDANCE_PARTICIPANT_SOCKET;if(!p)return;const srv=net.createServer(s=>s.destroy());servers.push(srv);srv.listen(p);},undefined,sockDir);
- const ups:(Upstream|null)[]=[];sup.on('upstream',(u:Upstream|null)=>ups.push(u));
- await sup.start(launch);
- const env=host.children[0].req.env;
- expect(env.ATTENDANCE_PARTICIPANT_PORT).toBeUndefined();
- expect(path.dirname(env.ATTENDANCE_PARTICIPANT_SOCKET)).toBe(sockDir);
- expect(ups.at(-1)).toEqual({socketPath:env.ATTENDANCE_PARTICIPANT_SOCKET});
- expect(sup.state).toMatchObject({state:'running',participant:{socketPath:env.ATTENDANCE_PARTICIPANT_SOCKET}});
- host.children[0].exit(1);
- await until(()=>sup.state.state==='running'&&host.children.length===2);
- expect(host.children[1].req.env.ATTENDANCE_PARTICIPANT_SOCKET).not.toBe(env.ATTENDANCE_PARTICIPANT_SOCKET);
- await sup.stop();
- for(const c of host.children)expect(existsSync(c.req.env.ATTENDANCE_PARTICIPANT_SOCKET)).toBe(false);
- for(const srv of servers)srv.close();
+ const {sup,launch,host}=setup(c=>{
+  const p=c.req.env.ATTENDANCE_PARTICIPANT_SOCKET;
+  if(!p)throw new Error('Register fixture has no Unix socket path.');
+  const srv=net.createServer(s=>s.destroy());servers.push(srv);
+  ready=bindFixture(srv,{path:p});
+  void ready.catch(()=>{}); // The service probe reports this error when it awaits readiness.
+ },async()=>{await ready;return true;},sockDir);
+ try{
+  const ups:(Upstream|null)[]=[];sup.on('upstream',(u:Upstream|null)=>ups.push(u));
+  await sup.start(launch);
+  const env=host.children[0].req.env;
+  expect(env.ATTENDANCE_PARTICIPANT_PORT).toBeUndefined();
+  expect(path.dirname(env.ATTENDANCE_PARTICIPANT_SOCKET)).toBe(sockDir);
+  expect(ups.at(-1)).toEqual({socketPath:env.ATTENDANCE_PARTICIPANT_SOCKET});
+  expect(sup.state).toMatchObject({state:'running',participant:{socketPath:env.ATTENDANCE_PARTICIPANT_SOCKET}});
+  host.children[0].exit(1);
+  await until(()=>sup.state.state==='running'&&host.children.length===2);
+  expect(host.children[1].req.env.ATTENDANCE_PARTICIPANT_SOCKET).not.toBe(env.ATTENDANCE_PARTICIPANT_SOCKET);
+  await sup.stop();
+  for(const c of host.children)expect(existsSync(c.req.env.ATTENDANCE_PARTICIPANT_SOCKET)).toBe(false);
+ }finally{
+  await sup.stop();
+  for(const srv of servers)srv.close();
+ }
 });
 
 test('Windows path: each register gets a fresh key and certificate; the gateway is pinned to that spawn only',async()=>{

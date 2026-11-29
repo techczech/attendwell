@@ -15,6 +15,7 @@ import { fakeHost, until, secretsOf, simulatedAcl, SIM_KEY, SIM_WINDOWS } from '
 import { pathToFileURL } from 'node:url';
 import { AttendanceStore } from '../../server/store-attendance.ts';
 import { fixture } from '../../tests/fixtures-attendance.ts';
+import { socketFixtureDir } from '../../tests/socket-fixture.ts';
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -27,7 +28,7 @@ const bunOpener: ReadOnlyOpener = (file) => {
 };
 
 function setup() {
-  const root = mkdtempSync(path.join(tmpdir(), 'aw-real-')); dirs.push(root);
+  const root = socketFixtureDir('aw-real-', 'moved/run/p-000000000000.sock'); dirs.push(root);
   const resourcesRoot = path.join(root, 'resources');
   const res = resourcePaths(resourcesRoot, SIM_KEY);
   for (const f of [res.sidecar, res.cloudflared]) { mkdirSync(path.dirname(f), { recursive: true }); writeFileSync(f, ''); }

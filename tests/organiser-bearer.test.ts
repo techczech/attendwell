@@ -6,7 +6,7 @@ import {join,resolve} from 'node:path';
 import {AttendanceStore} from '../server/store-attendance';
 import {createHandler} from '../server/http-attendance';
 import {fixture} from './fixtures-attendance';
-import {serviceTestEnv,participantTransport,removeTempDir} from './service-spawn';
+import {serviceTestEnv,participantFixtureDir,participantTransport,removeTempDir} from './service-spawn';
 // The desktop app's organiser listener: a per-start key (32 bytes, base64url) that every request must carry as a bearer, so
 // another process or account on the same computer cannot use the loopback organiser listener. Fictional data only.
 const origin='http://127.0.0.1:4318';
@@ -69,7 +69,7 @@ function spawn(dir:string,env:Record<string,string>,stdin?:Input){
 const line=(o:unknown)=>JSON.stringify(o)+'\n';
 
 test('start: the service takes the key from its standard input, refuses the organiser API without it, never prints it; participants unaffected',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'attendance-bearer-'));const [port,participantPort]=freePorts(2);const local=`http://127.0.0.1:${port}`;
+ const dir=participantFixtureDir('aw-bearer-');const [port,participantPort]=freePorts(2);const local=`http://127.0.0.1:${port}`;
  writeFileSync(join(dir,'service.json'),JSON.stringify({origin:local,users:{}}));
  const k=key();
  // The participant listener as the desktop app runs it here: a private socket (macOS), or TCP with a pinned certificate

@@ -1,12 +1,11 @@
 import {test,expect} from 'bun:test';
 import http from 'node:http';
 import {randomBytes} from 'node:crypto';
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {rmSync,writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {createParticipantGateway} from '../runtime/participant-gateway.ts';
 import {freeLoopbackPort} from '../runtime/process-control.ts';
-import {serviceTestEnv,participantTransport} from '../../tests/service-spawn.ts';
+import {serviceTestEnv,participantFixtureDir,participantTransport} from '../../tests/service-spawn.ts';
 
 // The real register service (server/start-attendance.ts, as the sidecar runs it) behind the real participant gateway, on
 // this platform's path: a Unix socket in a private folder (macOS), or loopback TCP with a pinned certificate (Windows). The device routes reach the service through the gateway; the organiser
@@ -24,7 +23,7 @@ function viaGateway(port:number,method:string,p:string,body?:unknown,extra:Recor
 }
 
 test('through the gateway: device routes and /pair reach the service; organiser routes, /api/names and /api/organiser/* never do',async()=>{
- const dir=mkdtempSync(path.join(tmpdir(),'aw-gw-svc-'));
+ const dir=participantFixtureDir('aw-gw-svc-');
  const port=await freeLoopbackPort();const local=`http://127.0.0.1:${port}`;
  let participantPort=await freeLoopbackPort();while(participantPort===port)participantPort=await freeLoopbackPort();
  const participant=participantTransport(dir,participantPort);
