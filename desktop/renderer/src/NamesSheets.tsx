@@ -125,73 +125,95 @@ function ColumnSelect({ id, label, columns, value, none, onChange }: { id: strin
 /** Import names from a file: column matching, the three figures, the rows that matter, nothing written until Add. */
 export function ImportNamesSheet({ initial, onMap, onUpdateBookings, onAdd, onClose }: { initial: NamesSheetView; onMap(m: NamesMapping): Answer; onUpdateBookings(on: boolean): Answer; onAdd(token: string): Answer; onClose(): void }): JSX.Element {
   const [view, setView] = useState<NamesSheetView>(initial);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<'preview' | 'add' | null>(null);
+  const intendedMapping = useRef(initial.mapping);
+  const previewRevision = useRef(0);
   const columns = view.columns ?? [];
   const m = view.mapping;
   const split = m !== null && m.name === null && (m.first !== null || m.last !== null);
-  const remap = async (patch: Partial<NamesMapping>): Promise<void> => {
-    if (!m) return;
-    setBusy(true);
-    const r = await onMap({ ...m, ...patch });
-    setBusy(false);
-    if (!r.ok) { setError(r.error); setView((v) => ({ ...v, token: null })); return; }
-    setError(null);
-    const v = asNames(r);
-    if (v) setView(v);
+
+  const refreshPreview = async (request: () => Answer): Promise<void> => {
+    const revision = ++previewRevision.current;
+    const mapping = intendedMapping.current;
+    setBusy('preview');
+    setView((previous) => ({ ...previous, mapping, plan: null, token: null, notice: null, error: null }));
+    try {
+      const result = await request();
+      if (revision !== previewRevision.current) return;
+      const next = asNames(result);
+      if (next) {
+        intendedMapping.current = next.mapping;
+        setView(next);
+      } else if (!result.ok) {
+        setView((previous) => ({ ...previous, error: result.error }));
+      }
+    } catch {
+      if (revision === previewRevision.current) {
+        setView((previous) => ({ ...previous, error: 'The preview could not be updated. Try again.' }));
+      }
+    } finally {
+      if (revision === previewRevision.current) setBusy(null);
+    }
   };
-  const toggleUpdates = async (on: boolean): Promise<void> => {
-    setBusy(true);
-    const r = await onUpdateBookings(on);
-    setBusy(false);
-    if (!r.ok) { setError(r.error); setView((v) => ({ ...v, token: null })); return; }
-    setError(null);
-    const v = asNames(r);
-    if (v) setView(v);
+
+  const remap = (patch: Partial<NamesMapping>): void => {
+    if (!intendedMapping.current || busy === 'add') return;
+    const mapping = { ...intendedMapping.current, ...patch };
+    intendedMapping.current = mapping;
+    void refreshPreview(() => onMap(mapping));
   };
+
   const add = async (): Promise<void> => {
-    if (!view.token) return;
-    setBusy(true);
-    const r = await onAdd(view.token);
-    setBusy(false);
-    if (!r.ok) { setError(r.error); return; }
-    const v = asNames(r);
-    if (v && !v.written) { setError(null); setView(v); }
+    if (busy || !view.token) return;
+    setBusy('add');
+    try {
+      const result = await onAdd(view.token);
+      if (!result.ok) { setView((previous) => ({ ...previous, error: result.error })); return; }
+      const next = asNames(result);
+      if (next && !next.written) {
+        intendedMapping.current = next.mapping;
+        setView(next);
+      }
+    } catch {
+      setView((previous) => ({ ...previous, error: 'The names could not be added. Try again.' }));
+    } finally {
+      setBusy(null);
+    }
   };
   const plan = view.plan;
   const shown = plan ? previewRows(plan) : null;
-  const withError = error ? { ...view, error } : view;
   return (
     <Sheet label="Import names" title={`Import names from ${view.filename ?? 'a file'}`} icon="file-up" onClose={onClose} width={1000}
-      foot={<Foot note="Kept only on this laptop. AttendWell records the file name and its checksum, not a copy of the file." view={withError} busy={busy} onClose={onClose} onAdd={() => void add()} />}>
+      foot={<Foot note="Kept only on this laptop. AttendWell records the file name and its checksum, not a copy of the file." view={view} busy={busy !== null} onClose={onClose} onAdd={() => void add()} />}>
       {m ? (
-        <div className="map-row" role="group" aria-label="Columns">
+        <fieldset className="map-row" aria-label="Columns" disabled={busy === 'add'}>
           <b>Columns</b>
           <label className="map-field" htmlFor="map-name">
             <span>Name from</span>
             <select id="map-name" value={split ? 'split' : m.name === null ? '' : String(m.name)}
-              onChange={(e) => void remap(e.target.value === 'split' ? { name: null, first: m.first ?? 0, last: m.last ?? Math.min(1, columns.length - 1) } : { name: e.target.value === '' ? null : Number(e.target.value), first: null, last: null })}>
+              onChange={(e) => remap(e.target.value === 'split' ? { name: null, first: m.first ?? 0, last: m.last ?? Math.min(1, columns.length - 1) } : { name: e.target.value === '' ? null : Number(e.target.value), first: null, last: null })}>
               <option value="">Choose a column</option>
               {columns.map((c, i) => <option key={i} value={i}>{c}</option>)}
               {columns.length > 1 ? <option value="split">First name and last name columns</option> : null}
             </select>
           </label>
-          {split ? <ColumnSelect id="map-first" label="First name from" columns={columns} value={m.first} none="None" onChange={(v) => void remap({ first: v })} /> : null}
-          {split ? <ColumnSelect id="map-last" label="Last name from" columns={columns} value={m.last} none="None" onChange={(v) => void remap({ last: v })} /> : null}
-          <ColumnSelect id="map-email" label="Email from" columns={columns} value={m.email} none="No email column" onChange={(v) => void remap({ email: v })} />
-          <ColumnSelect id="map-status" label="Booking status from" columns={columns} value={m.status} none="No status column" onChange={(v) => void remap({ status: v })} />
-          <ColumnSelect id="map-date" label="Date from" columns={columns} value={m.date} none="No date column" onChange={(v) => void remap({ date: v })} />
-          <label className="check"><input type="checkbox" checked={m.header} onChange={(e) => void remap({ header: e.target.checked })} />First row is a header</label>
-        </div>
+          {split ? <ColumnSelect id="map-first" label="First name from" columns={columns} value={m.first} none="None" onChange={(v) => remap({ first: v })} /> : null}
+          {split ? <ColumnSelect id="map-last" label="Last name from" columns={columns} value={m.last} none="None" onChange={(v) => remap({ last: v })} /> : null}
+          <ColumnSelect id="map-email" label="Email from" columns={columns} value={m.email} none="No email column" onChange={(v) => remap({ email: v })} />
+          <ColumnSelect id="map-status" label="Booking status from" columns={columns} value={m.status} none="No status column" onChange={(v) => remap({ status: v })} />
+          <ColumnSelect id="map-date" label="Date from" columns={columns} value={m.date} none="No date column" onChange={(v) => remap({ date: v })} />
+          <label className="check"><input type="checkbox" checked={m.header} onChange={(e) => remap({ header: e.target.checked })} />First row is a header</label>
+        </fieldset>
       ) : null}
       {view.canUpdateBookings ? (
         <label className="check update-bookings">
-          <input type="checkbox" checked={view.updateBookings} disabled={busy || view.written} onChange={(e) => void toggleUpdates(e.target.checked)} />
+          <input type="checkbox" checked={view.updateBookings} disabled={busy !== null || view.written} onChange={(e) => { const on = e.target.checked; void refreshPreview(() => onUpdateBookings(on)); }} />
           Update booking status for people already in the register (matched by email, cancellations included). Check-ins are never changed.
         </label>
       ) : null}
       {plan ? <Tally variant="cards" lines={importTally(plan)} /> : null}
-      <Notes view={withError} />
+      {busy === 'preview' ? <p className="none" role="status">Updating preview…</p> : null}
+      <Notes view={view} />
       {shown ? (
         <div className="preview-table" role="table" aria-label="Rows">
           <div className="pt-row head" role="row"><span>Row</span><span>Name</span><span>Email</span><span>Result</span></div>

@@ -321,7 +321,7 @@ textarea.paste:focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 
 .tally.stack .tally-line.good, .tally.stack .tally-line.info { background: #fff; border-color: var(--row-line); color: var(--ink); }
 .warn-card { display: flex; gap: 8px; align-items: flex-start; background: #fff3d6; border: 1px solid #d8a21f; color: #5c3d00; border-radius: 8px; padding: 10px 12px; margin-top: 8px; }
 .foot-note { margin-right: auto; display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
-.map-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+.map-row { border: 0; margin: 0; padding: 0; min-inline-size: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
 .map-field { display: inline-flex; align-items: center; gap: 8px; }
 .map-field select { height: 32px; border: 1px solid #aab6c0; border-radius: 8px; padding: 0 8px; font: inherit; background: #fff; color: var(--ink); max-width: 220px; }
 .preview-table { border: 1px solid var(--row-line); border-radius: 8px; overflow: auto; max-height: 340px; margin-top: 10px; }
