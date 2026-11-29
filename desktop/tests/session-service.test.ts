@@ -4,6 +4,11 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Resvg } from '@resvg/resvg-js';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { hashOf, newCredential, participantOrigin, setup as setupPairing } from '../../tests/device-helpers.ts';
+import { QrCode } from '../renderer/src/PairSheet.tsx';
 import { OrganiserError, type OrganiserFactory } from '../main/organiser-client.ts';
 import { createFakeRuntime, type FakeRuntime } from '../main/fake-runtime.ts';
 import { SessionService, quitPlan } from '../main/session-service.ts';
@@ -675,5 +680,53 @@ test('the participant shortcut follows only the current workshop and its live pa
     expect(svc.participantShortcutUrl(workshop.id)).toBeNull();
   } finally {
     svc.dispose();
+  }
+});
+
+
+// Decode the actual rendered QR with an independent scanner when it is available.
+const zbar = Bun.which('zbarimg');
+function decodeQr(svg: string): string {
+  const png = new Resvg(svg, { fitTo: { mode: 'width', value: 480 } }).render().asPng();
+  const scan = Bun.spawnSync([zbar!, '--nodisplay', '--quiet', '--raw', '-'], { stdin: png });
+  if (scan.exitCode !== 0) throw new Error('The QR image could not be decoded.');
+  return scan.stdout.toString().trimEnd();
+}
+
+test.skipIf(zbar === null)('the browser QR decodes to the participant URL, while the pairing QR still pairs one device', async () => {
+  const s = await setup({ seedNames: false });
+  const pairing = setupPairing();
+  try {
+    await online(s);
+    const service = s.rt.status.get().service;
+    if (service.state !== 'running') throw new Error('Expected the running fixture');
+    s.rt.fake.setTunnel({ state: 'online', url: participantOrigin });
+    s.rt.fake.setService({ ...service, participantOrigin });
+
+    const offer = await pairing.pairing();
+    const shortcut = s.svc.participantShortcutQr(s.today.id);
+    if (!shortcut) throw new Error('Expected a participant shortcut');
+    const { size, path } = shortcut.qr;
+    const browser = decodeQr(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" shape-rendering="crispEdges"><rect width="${size}" height="${size}" fill="#fff"/><path d="${path}" fill="#111"/></svg>`);
+    expect(browser).toBe(participantOrigin + '/check-in');
+    expect(browser).toBe(shortcut.url);
+    expect(browser).not.toContain(offer.shortCode);
+
+    const svg = renderToStaticMarkup(createElement(QrCode, { text: offer.qrPayload }));
+    const decoded = new URL(decodeQr(svg.replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" ')));
+    const fragment = new URLSearchParams(decoded.hash.slice(1));
+    expect(decoded.origin + decoded.pathname).toBe(participantOrigin + '/pair');
+    expect(decoded.search).toBe('');
+    expect(fragment.get('v')).toBe('1');
+    expect(fragment.get('code')).toBe(offer.shortCode);
+
+    const code = fragment.get('code');
+    expect((await pairing.dev('hello', { body: { code } })).status).toBe(200);
+    expect((await pairing.dev('pair', { body: { code, credentialHash: hashOf(newCredential()) } })).status).toBe(201);
+    expect((await pairing.dev('pair', { body: { code, credentialHash: hashOf(newCredential()) } })).status).toBe(401);
+    expect((await pairing.org('GET', '/api/organiser/devices')).body.devices).toHaveLength(1);
+  } finally {
+    pairing.store.close();
+    s.svc.dispose();
   }
 });

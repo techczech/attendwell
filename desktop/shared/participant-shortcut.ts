@@ -1,5 +1,11 @@
 import { validBasePath } from '../../server/workshop-config.ts';
+import type { QrDrawing } from './qr-code.ts';
 import type { RuntimeSnapshot } from './runtime-types.ts';
+
+export interface ParticipantShortcut {
+  url: string;
+  qr: QrDrawing;
+}
 
 const DNS_HOST = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z](?:[a-z0-9-]*[a-z0-9])?$/;
 const LOCAL_HOST = /\.(?:localhost|local|internal|home\.arpa)$/;
