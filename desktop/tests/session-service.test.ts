@@ -7,9 +7,17 @@ import { join } from 'node:path';
 import { Resvg } from '@resvg/resvg-js';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { hashOf, newCredential, participantOrigin, setup as setupPairing } from '../../tests/device-helpers.ts';
+import { hashOf, newCredential, privacyViolations, participantOrigin, setup as setupPairing } from '../../tests/device-helpers.ts';
 import { QrCode } from '../renderer/src/PairSheet.tsx';
-import { OrganiserError, type OrganiserFactory } from '../main/organiser-client.ts';
+// @ts-ignore The existing edge worker is JavaScript.
+import { handle as proxyRequest } from '../../cloudflare/worker/_worker.js';
+import { createHandler } from '../../server/http-attendance.ts';
+import { AttendanceStore } from '../../server/store-attendance.ts';
+import { exampleWorkshop, parseWorkshopConfig } from '../../server/workshop-config.ts';
+import { participantBase } from '../../src/offline-participant.ts';
+import { parseSessionAction } from '../shared/ipc.ts';
+import type { QrDrawing } from '../shared/qr-code.ts';
+import { createHttpOrganiser, OrganiserError, type OrganiserFactory } from '../main/organiser-client.ts';
 import { createFakeRuntime, type FakeRuntime } from '../main/fake-runtime.ts';
 import { SessionService, quitPlan } from '../main/session-service.ts';
 import { repairsIn, toolbarModel } from '../shared/session-model.ts';
@@ -693,6 +701,10 @@ function decodeQr(svg: string): string {
   return scan.stdout.toString().trimEnd();
 }
 
+function decodeDrawing({ size, path }: QrDrawing): string {
+  return decodeQr(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" shape-rendering="crispEdges"><rect width="${size}" height="${size}" fill="#fff"/><path d="${path}" fill="#111"/></svg>`);
+}
+
 test.skipIf(zbar === null)('the browser QR decodes to the participant URL, while the pairing QR still pairs one device', async () => {
   const s = await setup({ seedNames: false });
   const pairing = setupPairing();
@@ -706,8 +718,7 @@ test.skipIf(zbar === null)('the browser QR decodes to the participant URL, while
     const offer = await pairing.pairing();
     const shortcut = s.svc.participantShortcutQr(s.today.id);
     if (!shortcut) throw new Error('Expected a participant shortcut');
-    const { size, path } = shortcut.qr;
-    const browser = decodeQr(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" shape-rendering="crispEdges"><rect width="${size}" height="${size}" fill="#fff"/><path d="${path}" fill="#111"/></svg>`);
+    const browser = decodeDrawing(shortcut.qr);
     expect(browser).toBe(participantOrigin + '/check-in');
     expect(browser).toBe(shortcut.url);
     expect(browser).not.toContain(offer.shortCode);
@@ -728,5 +739,96 @@ test.skipIf(zbar === null)('the browser QR decodes to the participant URL, while
   } finally {
     pairing.store.close();
     s.svc.dispose();
+  }
+});
+
+
+test('the workshop shortcut opens the participant route through a loopback edge and respects closure', async () => {
+  const { rt, svc: fakeSession } = await setup({ seedNames: false });
+  fakeSession.dispose();
+  const made = await rt.workshops.create({ title: 'Prism Kit Studio', date: '2026-10-30' });
+  const config = parseWorkshopConfig({
+    ...exampleWorkshop, sessionId: made.id, title: made.title, date: made.date,
+    participantBasePath: '/prism-kits', publicOrigin: 'https://classroom.example.org',
+  });
+  const originHost = 'tunnel.example.net';
+  const publicOrigin = config.publicOrigin!;
+  const store = new AttendanceStore(':memory:', config);
+  const assets = join(import.meta.dir, '../..');
+  const participant = createHandler(store, { origin: 'https://' + originHost, users: {}, participantOnly: true }, assets);
+  const organiser = createHandler(store, { origin: 'http://127.0.0.1:1', users: {}, localAdmin: true }, assets);
+  const organiserFetch = ((input, init) => organiser(new Request(input, init))) as typeof fetch;
+  const svc = new SessionService({
+    port: rt, organiser: (url) => createHttpOrganiser(url, organiserFetch),
+    hostName: 'Fixture Mac', changed: () => {}, pollMs: 0,
+  });
+  const env = { CHECKIN_PREFIX: config.participantBasePath, CHECKIN_PUBLIC_ORIGIN: publicOrigin, CHECKIN_ORIGIN_HOST: originHost };
+  const edge = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    fetch(request) {
+      const incoming = new URL(request.url);
+      return proxyRequest(new Request(publicOrigin + incoming.pathname + incoming.search, request), env, participant);
+    },
+  });
+  try {
+    store.addParticipant({ name: 'Marlow Fablefern', email: 'marlow@example.org' }, 'fictional organiser');
+    store.addParticipant({ name: 'Aster Paperbell', email: 'aster@example.org' }, 'fictional organiser');
+    await svc.show(made.id);
+    expect((await svc.start()).ok).toBe(true);
+    const { service } = rt.status.get();
+    if (service.state !== 'running') throw new Error('Expected the running fixture');
+    const base = publicOrigin + config.participantBasePath;
+    rt.fake.setTunnel({ state: 'online', url: base });
+    rt.fake.setService({ ...service, participantOrigin: base });
+
+    const request = parseSessionAction({ kind: 'participant-shortcut', workshopId: made.id, url: 'https://elsewhere.example.org' });
+    expect(request).toEqual({ kind: 'participant-shortcut', workshopId: made.id });
+    if (request.kind !== 'participant-shortcut') throw new Error('Expected the shortcut action');
+    const before = store.list();
+    const revision = store.windowRevision();
+    const shortcut = svc.participantShortcutQr(request.workshopId);
+    if (!shortcut) throw new Error('Expected a participant shortcut');
+    expect(svc.participantShortcutQr('another-workshop')).toBeNull();
+
+    // Machines without the independent decoder still exercise the real browser routes.
+    const decoded = new URL(zbar === null ? shortcut.url : decodeDrawing(shortcut.qr));
+    expect(decoded.href).toBe(base + '/');
+    expect(participantBase(decoded.pathname)).toBe(config.participantBasePath);
+    const visit = (destination: URL, init?: RequestInit) =>
+      fetch(new URL(destination.pathname + destination.search, edge.url), init);
+    const response = await visit(decoded);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Content-Type')).toContain('text/html');
+    expect(await response.text()).toContain('id="root"');
+
+    const namesUrl = new URL('api/participant-names', decoded);
+    const namesResponse = await visit(namesUrl);
+    expect(namesResponse.status).toBe(200);
+    const names = await namesResponse.json() as { participants: { name: string; token: string }[]; workshop: { title: string } };
+    expect(names.workshop.title).toBe(made.title);
+    expect(names.participants.map((p) => p.name)).toEqual(['Aster Paperbell', 'Marlow Fablefern']);
+    expect(privacyViolations(names)).toEqual([]);
+    for (const path of ['api/roster', 'api/organiser/devices', 'api/organiser/pairing-sessions', 'device/v1/pair']) {
+      expect((await visit(new URL(path, decoded))).status).toBe(404);
+    }
+    expect(store.windowRevision()).toBe(revision);
+    expect(store.list()).toEqual(before);
+    expect(store.db.query('SELECT count(*) AS n FROM devices').get()).toEqual({ n: 0 });
+    expect(store.db.query('SELECT count(*) AS n FROM pairing_sessions').get()).toEqual({ n: 0 });
+
+    expect((await svc.setWindow('close')).ok).toBe(true);
+    expect((await visit(decoded)).status).toBe(200);
+    expect((await visit(namesUrl)).status).toBe(410);
+    const checkIn = await visit(new URL('api/participant-check-in', decoded), {
+      method: 'POST',
+      headers: { Origin: publicOrigin, 'Content-Type': 'application/json', 'X-Attendance-Request': '1' },
+      body: JSON.stringify({ token: names.participants[0].token }),
+    });
+    expect(checkIn.status).toBe(410);
+    expect(store.list()).toEqual(before);
+  } finally {
+    svc.dispose();
+    await edge.stop(true);
+    store.close();
   }
 });
