@@ -14,6 +14,8 @@ export function reportedCases(log:string):ReportedCase[] {
  const cases:ReportedCase[]=[];
  let fixture:FixtureProblem|undefined;
  for(const line of log.split(/\r?\n/)){
+  // Bun repeats failures and skips in a footer after reporting each case.
+  if(/^\d+ tests? (?:failed|skipped|todo):$/.test(line.trim()))break;
   const issue=/^error: \[AttendWell fixture (missing|child failed)\] (.+)$/.exec(line);
   if(issue)fixture={kind:issue[1]==='missing'?'missing prerequisite':'failed child',detail:issue[2]};
   const result=/^\((pass|fail|skip|todo)\) (.+?)(?: \[[\d.]+m?s\])?$/.exec(line.trimEnd());
