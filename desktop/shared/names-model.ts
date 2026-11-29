@@ -3,7 +3,7 @@
 // only says them.
 import type { NameListRecord, NameRow, NamesPlan, RowResult } from '../../server/names-list.ts';
 import type { RecoveryReport, RecoveryRow } from '../../server/device-attendance.ts';
-import type { Roster } from './register-model.ts';
+import { heldText, type Roster } from './register-model.ts';
 
 export type { NameListRecord, NameRow, NamesPlan, RecoveryReport, RecoveryRow, RowResult };
 
@@ -196,5 +196,6 @@ const RECOVERY_REASONS: Record<string, string> = {
 };
 /** Why a recovered check-in needs review or could not be read. */
 export function recoveryReason(row: RecoveryRow): string {
+  if (row.registerReason) return heldText(row.registerReason);
   return RECOVERY_REASONS[row.reason ?? ''] ?? (row.outcome === 'refused' ? RECOVERY_REASONS.invalid! : 'Held for you to check.');
 }

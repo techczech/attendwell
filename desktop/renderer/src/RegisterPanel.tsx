@@ -36,7 +36,7 @@ export interface RegisterPanelProps {
   onImportNames(): void;
 }
 
-const CHIP: Record<string, string> = { here: 'here', 'walk-in': 'walkin', 'not-yet': 'notyet', held: 'held', waiting: 'notyet' };
+const CHIP: Record<RegisterRow['status'], string> = { here: 'here', 'walk-in': 'walkin', 'not-yet': 'notyet', held: 'held', waiting: 'notyet', cancelled: 'notyet' };
 
 function StatusChip({ row }: { row: RegisterRow }): JSX.Element {
   const icon = row.status === 'here' ? 'check' : row.status === 'walk-in' ? 'user-plus' : row.status === 'held' ? 'circle-alert' : null;
@@ -116,7 +116,7 @@ export function RegisterPanel(p: RegisterPanelProps): JSX.Element {
           <div className="empty"><h2>No one matches</h2><p>Change the search or the filter.</p></div>
         ) : view.rows.map((r) => (
           <div key={r.id} role="option" aria-selected={ui.selectedId === r.id} tabIndex={-1} className={`rrow ${r.status === 'held' ? 'held' : ''}`}
-            data-person={r.id} onClick={() => p.onUi({ selectedId: r.id })} onDoubleClick={() => { if (p.editable && r.canCheckIn) p.onMark(r.id, true); }}>
+            data-person={r.id} onClick={() => p.onUi({ selectedId: r.id })} onDoubleClick={() => { if (p.editable && r.canCheckIn && !r.present) p.onMark(r.id, true); }}>
             <div className="rname"><span className="avatar" aria-hidden="true">{r.initials}</span><b>{r.name}</b></div>
             <div className={`remail ${r.email ? '' : 'none'}`}>{r.email ?? (r.walkIn ? 'No email' : '')}</div>
             <div className="rtime">{r.arrived ?? '—'}</div>
@@ -133,7 +133,9 @@ export function RegisterPanel(p: RegisterPanelProps): JSX.Element {
               <div className="rheld">
                 <span>{r.heldReason}</span>
                 <span className="grow" />
-                <button type="button" className="btn small" disabled={!p.editable || p.busy || !r.inRoster} onClick={(e) => { e.stopPropagation(); p.onResolve(r.id, 'check-in'); }}><Icon name="check" size={14} />Check in</button>
+                {r.canCheckIn ? (
+                  <button type="button" className="btn small" disabled={!p.editable || p.busy} onClick={(e) => { e.stopPropagation(); p.onResolve(r.id, 'check-in'); }}><Icon name="check" size={14} />Check in</button>
+                ) : null}
                 <button type="button" className="btn small" disabled={!p.editable || p.busy} onClick={(e) => { e.stopPropagation(); p.onResolve(r.id, 'dismiss'); }}>Keep not checked in</button>
               </div>
             ) : null}

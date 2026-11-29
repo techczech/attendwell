@@ -121,6 +121,9 @@ describe('commands on the session screen', () => {
     expect(why('register.check-in', ctx(view(), { person: { held: false, present: true, canCheckIn: false }, device: null }))).toBe('This person is already checked in.');
     expect(why('held.check-in', c)).toBe('Select a person held for review first.');
     expect(why('held.check-in', ctx(view(), { person: { held: true, present: false, canCheckIn: true }, device: null }))).toBeNull();
+    const heldIneligible = ctx(view(), { person: { held: true, present: false, canCheckIn: false }, device: null });
+    expect(why('held.check-in', heldIneligible)).toBe('This held booking cannot be checked in.');
+    expect(why('held.keep-not-checked-in', heldIneligible)).toBeNull();
     expect(why('checkin.reopen', c)).toBe('Check-in is already open.');
     expect(why('register.undo', c)).toBe('There is nothing to undo.');
     expect(why('register.undo', ctx(view({ canUndo: true })))).toBeNull();

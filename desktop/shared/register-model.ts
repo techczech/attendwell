@@ -5,7 +5,7 @@ export interface RosterPerson {
   id: string;
   name: string;
   email: string;
-  /** confirmed, waiting or cancelled (cancelled people are not in the active roster). */
+  /** confirmed, waiting or cancelled (the active roster can include cancelled bookings). */
   booking: string;
   present: boolean;
   admitted: boolean;
@@ -42,19 +42,19 @@ export interface Roster {
 
 export type RegisterFilter = 'all' | 'here' | 'not-yet' | 'held';
 export type RegisterSort = 'newest' | 'name' | 'arrival';
-export type RowStatus = 'here' | 'walk-in' | 'not-yet' | 'held' | 'waiting';
+export type RowStatus = 'here' | 'walk-in' | 'not-yet' | 'held' | 'waiting' | 'cancelled';
 
 export const FILTER_LABELS: Record<RegisterFilter, string> = { all: 'All', here: 'Here', 'not-yet': 'Not yet', held: 'Held' };
 export const FILTER_ORDER: readonly RegisterFilter[] = ['all', 'here', 'not-yet', 'held'];
 export const SORT_LABELS: Record<RegisterSort, string> = { newest: 'Newest arrivals first', name: 'Name A–Z', arrival: 'Arrival order' };
 export const SORT_ORDER: readonly RegisterSort[] = ['newest', 'name', 'arrival'];
-export const STATUS_LABELS: Record<RowStatus, string> = { here: 'Here', 'walk-in': 'Walk-in', 'not-yet': 'Not yet', held: 'Held for review', waiting: 'Waiting list' };
+export const STATUS_LABELS: Record<RowStatus, string> = { here: 'Here', 'walk-in': 'Walk-in', 'not-yet': 'Not yet', held: 'Held for review', waiting: 'Waiting list', cancelled: 'Cancelled' };
 
 const HELD_TEXT: Record<string, string> = {
-  changed: 'Changed by an organiser after the iPad saved this check-in.',
+  changed: 'This record changed after the iPad saved this check-in (an organiser change or a newer booking list).',
   'duplicate-name': 'There is more than one booking with this name.',
-  'not-eligible': 'This booking needs an organiser check.',
-  'not-in-roster': 'This booking is no longer in the name list.',
+  'not-eligible': 'The booking is cancelled or not admitted from the waiting list.',
+  'not-in-roster': 'A later full import no longer holds this booking under the same record.',
 };
 export const heldText = (reason: string): string => HELD_TEXT[reason] ?? 'This check-in needs an organiser check.';
 
@@ -72,9 +72,10 @@ export interface RegisterRow {
   arrivedAt: string | null;
   heldReason: string | null;
   version: number;
-  /** Check in is offered for this row (not for a waiting-list person who has not been admitted, nor a booking missing from the list). */
+  /** Check in is offered for an eligible booking. A held check-in can also be resolved when the person is already here. */
   canCheckIn: boolean;
   inRoster: boolean;
+  cancelled: boolean;
 }
 
 export interface RegisterCounts { total: number; here: number; notYet: number; held: number; walkIns: number }
@@ -118,11 +119,12 @@ export function rowsOf(roster: Roster): RegisterRow[] {
     const c = held.get(p.id);
     const walkIn = isWalkIn(p.id);
     const waiting = p.booking === 'waiting' && !p.admitted;
-    const status: RowStatus = c ? 'held' : p.present ? (walkIn ? 'walk-in' : 'here') : waiting ? 'waiting' : 'not-yet';
+    const cancelled = p.booking === 'cancelled';
+    const status: RowStatus = c ? 'held' : p.present ? (walkIn ? 'walk-in' : 'here') : cancelled ? 'cancelled' : waiting ? 'waiting' : 'not-yet';
     return {
       id: p.id, name: p.name, initials: initialsOf(p.name), email: p.email || null, walkIn, status, present: p.present,
       arrived: p.present ? clockOf(p.updatedAt) : null, arrivedAt: p.present ? p.updatedAt : null,
-      heldReason: c ? heldText(c.reason) : null, version: p.version, canCheckIn: !p.present && !waiting, inRoster: true,
+      heldReason: c ? heldText(c.reason) : null, version: p.version, canCheckIn: !cancelled && !waiting && (!p.present || !!c), inRoster: true, cancelled,
     };
   });
   // A held check-in for a booking a re-import removed is still listed, so the organiser can keep it as not checked in.
@@ -130,17 +132,19 @@ export function rowsOf(roster: Roster): RegisterRow[] {
     if (known.has(c.participantId)) continue;
     rows.push({
       id: c.participantId, name: c.name, initials: initialsOf(c.name), email: null, walkIn: false, status: 'held', present: false, arrived: null, arrivedAt: null,
-      heldReason: heldText(c.reason), version: 0, canCheckIn: false, inRoster: false,
+      heldReason: heldText(c.reason), version: 0, canCheckIn: false, inRoster: false, cancelled: false,
     });
   }
   return rows;
 }
 
+const isNotYet = (row: RegisterRow): boolean => !row.present && !row.cancelled && row.status !== 'held';
+
 export function countsOf(rows: RegisterRow[]): RegisterCounts {
   return {
-    total: rows.filter((r) => r.inRoster).length,
+    total: rows.filter((r) => r.inRoster && (!r.cancelled || r.present)).length,
     here: rows.filter((r) => r.present).length,
-    notYet: rows.filter((r) => !r.present && r.status !== 'held').length,
+    notYet: rows.filter(isNotYet).length,
     held: rows.filter((r) => r.status === 'held').length,
     walkIns: rows.filter((r) => r.walkIn && r.present).length,
   };
@@ -166,7 +170,7 @@ export function buildRegister(roster: Roster, q: RegisterQuery): RegisterView {
   const needle = fold(q.query.trim());
   const kept = all.filter((r) => {
     if (q.filter === 'here' && !r.present) return false;
-    if (q.filter === 'not-yet' && (r.present || r.status === 'held')) return false;
+    if (q.filter === 'not-yet' && !isNotYet(r)) return false;
     if (q.filter === 'held' && r.status !== 'held') return false;
     return !needle || fold(r.name).includes(needle) || fold(r.email ?? '').includes(needle);
   });
