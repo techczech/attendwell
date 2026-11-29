@@ -628,7 +628,7 @@ test('the participant shortcut follows only the current workshop and its live pa
     expect(svc.participantShortcutUrl(workshop.id)).toBe(tunnel.url + '/check-in');
 
     const first = 'https://check-in.example.org/lantern-lab';
-    const next = 'https://check-in.example.org/s/lantern-lab';
+    const next = 'https://replacement.example.org/lantern-lab';
     const setBase = (url: string) => {
       rt.fake.setTunnel({ state: 'online', url });
       rt.fake.setService({ ...service, participantOrigin: url });
@@ -653,6 +653,7 @@ test('the participant shortcut follows only the current workshop and its live pa
       first + '#v=1&code=example',
       'https://check-in.example.org/other/../lantern-lab',
       'https://check-in.example.org/api/roster',
+      'https://check-in.example.org/s/lantern-lab',
       'https://check-in.example.org/pair',
     ]) {
       setBase(invalid);

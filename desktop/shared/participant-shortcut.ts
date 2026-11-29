@@ -22,8 +22,7 @@ export function participantShortcutUrl(runtime: RuntimeSnapshot, workshopId: str
 
   if (base.pathname === '/') return base.origin + '/check-in';
   const prefix = base.pathname.replace(/\/$/, '');
-  const parts = prefix.slice(1).split('/');
-  if (parts.some((part) => !validBasePath('/' + part)) || ['/pair', '/device'].includes('/' + parts[0])) return null;
+  if (!validBasePath(prefix) || prefix === '/pair' || prefix === '/device') return null;
   // Prefixed browser links end in a slash so their relative assets and API requests stay under the prefix.
   return base.origin + prefix + '/';
 }
