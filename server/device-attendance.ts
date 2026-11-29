@@ -51,12 +51,14 @@ const DEVICE_ID=/^[A-Za-z0-9_-]{1,64}$/;
 export type Window={state:'open'|'closed';revision:number;openedAt:string|null;closesAt:string|null};
 export type Device={id:string;label:string;credentialHash:string;pairedAt:string;lastSeenAt:string|null;revokedAt:string|null;appVersion:string|null;protocolVersion:number|null;reportedPending:number|null;reportedHeld:number|null;oldestPendingAt:string|null;reportedAt:string|null};
 type Session={id:string;codeHash:string;label:string;targetDeviceId:string|null;createdAt:number;expiresAt:number;failedAttempts:number;pausedUntil:number|null;cancelledAt:number|null;spentAt:number|null;spentHash:string|null;deviceId:string|null};
-export type RecoveryRow={opId:string;name:string;outcome:'recorded'|'already'|'review'|'refused';reason?:string};
+export type RecoveryRow={opId:string;name:string;outcome:'recorded'|'already'|'review'|'refused';reason?:string;registerReason?:RegisterReason};
 export type RecoveryReport={eventCode:string;deviceId:string;deviceLabel:string|null;exportedAt:string|null;rows:RecoveryRow[];counts:{recorded:number;already:number;review:number;refused:number};written:boolean};
 export type Outcome={opId:string;outcome:'applied'|'already_applied'|'held'|'closed';reason?:string};
 // Register conflict reasons as the iPad sees them; "stale" is the contract fixture's word for a record changed since the iPad saw it.
 // "not-in-roster": the person's booking was removed by an import after the iPad saw it; the protocol's nearest reason is not_on_form.
-const HELD_REASON:Record<string,string>={changed:'stale','duplicate-name':'duplicate_name','not-eligible':'not_on_form','not-in-roster':'not_on_form'};
+const HELD_REASON={changed:'stale','duplicate-name':'duplicate_name','not-eligible':'not_on_form','not-in-roster':'not_on_form'} as const;
+type RegisterReason=keyof typeof HELD_REASON;
+type AppliedCheckIn={wire:Outcome;registerReason?:RegisterReason};
 
 export class DeviceRegistry {
  private readonly secret:string;
@@ -262,7 +264,7 @@ export class DeviceRegistry {
   if(body?.eventId!==this.event().eventId)return {status:409,body:{error:'event_moved'}};
   const ops=body.operations;
   if(!Array.isArray(ops)||!ops.length||ops.length>MAX_BATCH||!ops.every(validOperation))return {status:400,body:{error:'bad_request'}};
-  const results=this.store.db.transaction(()=>ops.map(op=>this.apply(device,op)))();
+  const results=this.store.db.transaction(()=>ops.map(op=>this.apply(device,op).wire))();
   return {status:200,body:{eventId:this.event().eventId,serverTime:iso(this.now()),window:this.window(),results}};
  }
  // Recovery file (iPad contract device-v1, format attendance-recovery): the check-ins an iPad saved but could not send. Each one
@@ -288,8 +290,8 @@ export class DeviceRegistry {
     const o=raw as {opId?:unknown;personToken?:unknown;displayName?:unknown};
     const shown=typeof o?.displayName==='string'?deviceText(o.displayName.slice(0,200),HIDDEN_NAME):HIDDEN_NAME;
     if(!validOperation(raw)){rows.push({opId:typeof o?.opId==='string'?o.opId.slice(0,80):'',name:shown,outcome:'refused',reason:'invalid'});continue;}
-    const r=this.apply(device,raw,{ignoreWindow:true,actor:'recovery-file:'+device.id});
-    rows.push({opId:r.opId,name:names.get(raw.personToken)??shown,outcome:r.outcome==='applied'?'recorded':r.outcome==='already_applied'?'already':'review',...(r.reason?{reason:r.reason}:{})});
+    const {wire:r,registerReason}=this.apply(device,raw,{ignoreWindow:true,actor:'recovery-file:'+device.id});
+    rows.push({opId:r.opId,name:names.get(raw.personToken)??shown,outcome:r.outcome==='applied'?'recorded':r.outcome==='already_applied'?'already':'review',...(r.reason?{reason:r.reason}:{}),...(registerReason?{registerReason}:{})});
    }
   };
   const ROLLBACK=new Error('dry run');
@@ -299,17 +301,17 @@ export class DeviceRegistry {
   return {eventCode:event.eventCode,deviceId:device.id,deviceLabel:label,exportedAt:typeof f.exportedAt==='string'&&Number.isFinite(Date.parse(f.exportedAt))?new Date(f.exportedAt).toISOString():null,
    rows,counts:{recorded:n('recorded'),already:n('already'),review:n('review'),refused:n('refused')},written:!dryRun};
  }
- private apply(device:Device,op:WireOperation,opts:{ignoreWindow?:boolean;actor?:string}={}):Outcome{
+ private apply(device:Device,op:WireOperation,opts:{ignoreWindow?:boolean;actor?:string}={}):AppliedCheckIn{
   const prior=this.store.db.query('SELECT participantId,kind,outcome,reason FROM operations WHERE opId=?').get(op.opId) as {participantId:string;kind:string;outcome:string;reason:string|null}|null;
   if(prior){
    // An opId reused for another person or channel is never applied twice; it goes to the organiser instead.
-   if(prior.kind!=='device-check-in'||!same(this.personToken(prior.participantId),op.personToken))return this.unmatched(device,op,'invalid');
+   if(prior.kind!=='device-check-in'||!same(this.personToken(prior.participantId),op.personToken))return {wire:this.unmatched(device,op,'invalid')};
    // A replay never reports "applied" twice: the first answer may have been lost, but the change happened once.
    return this.outcome(op.opId,prior.outcome==='applied'?'already':prior.outcome,prior.reason);
   }
-  if(!opts.ignoreWindow&&!this.store.participantWindow(this.now()).open)return {opId:op.opId,outcome:'closed'};
+  if(!opts.ignoreWindow&&!this.store.participantWindow(this.now()).open)return {wire:{opId:op.opId,outcome:'closed'}};
   const person=this.person(op.personToken);
-  if(!person)return this.unmatched(device,op,'unknown_person');
+  if(!person)return {wire:this.unmatched(device,op,'unknown_person')};
   const by={kind:'device-check-in',actor:opts.actor??'device:'+device.id,deviceId:device.id};
   // Checked in on the iPad, then removed by a re-import before the upload: held in the register's conflict queue, never applied.
   if(!person.active){this.store.holdForReview(person.id,{opId:op.opId,queuedAt:op.recordedAt},'not-in-roster',by);return this.outcome(op.opId,'conflict','not-in-roster');}
@@ -317,10 +319,11 @@ export class DeviceRegistry {
   const r=this.store.participantCheckIn(id,{opId:op.opId,basis:op.baseRevision,queuedAt:op.recordedAt},by);
   return this.outcome(op.opId,r.outcome,r.reason);
  }
- private outcome(opId:string,outcome:string,reason:string|null):Outcome{
-  if(outcome==='applied')return {opId,outcome:'applied'};
-  if(outcome==='already')return {opId,outcome:'already_applied'};
-  return {opId,outcome:'held',reason:HELD_REASON[reason??'']??'not_on_form'};
+ private outcome(opId:string,outcome:string,reason:string|null):AppliedCheckIn{
+  if(outcome==='applied')return {wire:{opId,outcome:'applied'}};
+  if(outcome==='already')return {wire:{opId,outcome:'already_applied'}};
+  const registerReason=reason&&Object.hasOwn(HELD_REASON,reason)?reason as RegisterReason:undefined;
+  return {wire:{opId,outcome:'held',reason:registerReason?HELD_REASON[registerReason]:'not_on_form'},registerReason};
  }
  // Held with no register record to attach to (unknown person, or an opId already used elsewhere): kept for the organiser's device list.
  private unmatched(device:Device,op:WireOperation,reason:'unknown_person'|'invalid'):Outcome{

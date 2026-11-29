@@ -56,7 +56,7 @@ export const IDLE_CTX: CommandCtx = {
 };
 
 type Avail = 'always' | 'setup' | 'selection' | 'later' | 'idle' | 'example' | 'whats-new' | 'workshops'
-  | 'register' | 'check-in' | 'undo' | 'held' | 'add' | 'pair' | 'pair-again' | 'device' | 'address' | 'retry' | 'end' | 'reopen' | 'export' | 'review'
+  | 'register' | 'check-in' | 'undo' | 'held' | 'held-check-in' | 'add' | 'pair' | 'pair-again' | 'device' | 'address' | 'retry' | 'end' | 'reopen' | 'export' | 'review'
   | 'names' | 'recovery';
 
 const REASONS = {
@@ -70,7 +70,7 @@ const REASONS = {
   noWorkshops: 'There are no workshops yet.',
 } as const;
 
-const SESSION_KINDS: ReadonlySet<Avail> = new Set(['register', 'check-in', 'undo', 'held', 'add', 'pair', 'pair-again', 'device', 'address', 'retry', 'end', 'reopen', 'export', 'review']);
+const SESSION_KINDS: ReadonlySet<Avail> = new Set(['register', 'check-in', 'undo', 'held', 'held-check-in', 'add', 'pair', 'pair-again', 'device', 'address', 'retry', 'end', 'reopen', 'export', 'review']);
 
 function notOpen(s: SessionCtx): string {
   return s.phase === 'ready' ? 'Start check-in first.' : s.phase === 'closed' || s.phase === 'past' ? 'Check-in is closed. Reopen check-in first.' : 'The register is not answering yet.';
@@ -85,11 +85,14 @@ function sessionReason(kind: Avail, c: CommandCtx): string | null {
     case 'check-in':
       if (!s.registerOpen) return notOpen(s);
       if (!s.person) return 'Select a person first.';
-      if (s.person.held) return 'This check-in is held. Use Check in (held for review).';
+      if (s.person.held) return s.person.canCheckIn ? 'This check-in is held. Use Check in (held for review).' : 'This held booking cannot be checked in.';
       if (s.person.present) return 'This person is already checked in.';
-      return s.person.canCheckIn ? null : 'This person is on the waiting list. Admit them first.';
+      return s.person.canCheckIn ? null : 'The booking is cancelled or not admitted from the waiting list.';
     case 'undo': return !s.registerOpen ? notOpen(s) : s.canUndo ? null : 'There is nothing to undo.';
-    case 'held': return !s.registerOpen ? notOpen(s) : s.person?.held ? null : 'Select a person held for review first.';
+    case 'held-check-in': case 'held':
+      if (!s.registerOpen) return notOpen(s);
+      if (!s.person?.held) return 'Select a person held for review first.';
+      return kind === 'held-check-in' && !s.person.canCheckIn ? 'This held booking cannot be checked in.' : null;
     case 'add': return s.registerOpen ? null : notOpen(s);
     case 'pair': return s.pair.ok ? null : s.pair.reason;
     case 'pair-again': return !s.pair.ok ? s.pair.reason : s.device ? null : 'Select an iPad first.';
@@ -182,7 +185,7 @@ export const COMMAND_ROWS: readonly Row[] = [
   { id: 'register.next', menu: 'View', cheat: 'Register', label: 'Next person', key: '↓', icon: 'chevron-down', avail: 'register', scope: 'register', noMenu: 'Repeat movement key' },
   { id: 'register.previous', menu: 'View', cheat: 'Register', label: 'Previous person', key: '↑', icon: 'chevron-up', avail: 'register', scope: 'register', noMenu: 'Repeat movement key' },
   { id: 'register.print', menu: 'Session', cheat: 'Register', label: 'Print the register…', key: '', icon: 'printer', avail: 'later' },
-  { id: 'held.check-in', menu: 'Session', cheat: 'Register', label: 'Check in (held for review)', key: '', icon: 'check', avail: 'held', noMenu: 'Needs a selected held row: Actions for the selection (⌘K) only' },
+  { id: 'held.check-in', menu: 'Session', cheat: 'Register', label: 'Check in (held for review)', key: '', icon: 'check', avail: 'held-check-in', noMenu: 'Needs a selected held row: Actions for the selection (⌘K) only' },
   { id: 'held.keep-not-checked-in', menu: 'Session', cheat: 'Register', label: 'Keep not checked in', key: '', icon: 'user-x', avail: 'held', noMenu: 'Needs a selected held row: Actions for the selection (⌘K) only' },
   // Session
   { id: 'person.add', menu: 'Session', cheat: 'Session', label: 'Add person', key: '⌘⌥N', icon: 'user-plus', avail: 'add' },

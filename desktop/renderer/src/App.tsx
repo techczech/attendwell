@@ -267,6 +267,7 @@ export function App(): JSX.Element | null {
   const statusLeft = view === 'session' && sessionId ? sessionStatusText(folderPath, snap.home, sessionId) : view === 'first-run' ? 'Not set up yet'
     : `${shortPath(folderPath, snap.home)} · ${countWorkshops(snap.listing) === 0 ? 'empty' : `${countWorkshops(snap.listing)} workshops`}`;
 
+  const liveCounts = sv?.roster && sv.workshopId === snap.runtime.workshopId ? register.counts : null;
   return (
     <div className="app">
       {view === 'first-run' ? (
@@ -304,7 +305,7 @@ export function App(): JSX.Element | null {
           onRebind={async (id, chord) => { const r = await api.rebind(id, chord); return r.ok ? null : r.error; }} />
       ) : null}
       {overlay?.kind === 'switcher' ? (
-        <WorkshopSwitcher listing={snap.listing} live={snap.runtime.session !== 'idle' && snap.runtime.workshopId ? { id: snap.runtime.workshopId, here: sv?.workshopId === snap.runtime.workshopId && sv.roster ? sv.roster.participants.filter((x) => x.present).length : null, names: sv?.workshopId === snap.runtime.workshopId && sv.roster ? sv.roster.participants.length : null } : null} today={snap.today} bindings={snap.bindings} platform={snap.platform}
+        <WorkshopSwitcher listing={snap.listing} live={snap.runtime.session !== 'idle' && snap.runtime.workshopId ? { id: snap.runtime.workshopId, here: liveCounts?.here ?? null, names: liveCounts?.total ?? null } : null} today={snap.today} bindings={snap.bindings} platform={snap.platform}
           onOpen={(id) => void open(id)} onShowAll={showAll} onNew={() => setOverlay({ kind: 'new' })} onClose={() => setOverlay(null)} />
       ) : null}
       {overlay?.kind === 'cheat' ? <CheatSheet bindings={snap.bindings} platform={snap.platform} onClose={() => setOverlay(null)} /> : null}

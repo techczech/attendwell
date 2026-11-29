@@ -34,9 +34,18 @@ describe('statuses and counts', () => {
     expect(q({ readOnly: true }).headline).toBe('3 of 6 attended');
   });
   test('a held reason is plain words, and a waiting-list person cannot be checked in', () => {
-    expect(q().rows.find((r) => r.id === 'd')!.heldReason).toBe('Changed by an organiser after the iPad saved this check-in.');
+    expect(q().rows.find((r) => r.id === 'd')!.heldReason).toBe('This record changed after the iPad saved this check-in (an organiser change or a newer booking list).');
     expect(q().rows.find((r) => r.id === 'w')!.canCheckIn).toBe(false);
     expect(q().rows.find((r) => r.id === 'b')!.canCheckIn).toBe(true);
+  });
+  test('a present cancelled person stays here and an unadmitted waiting-list hold cannot be checked in', () => {
+    const r: Roster = {
+      participants: [person('c', 'Cancelled', { booking: 'cancelled', present: true }), person('w', 'Waiting', { booking: 'waiting' })],
+      conflicts: [{ participantId: 'w', name: 'Waiting', reason: 'not-eligible', queuedAt: null, receivedAt: null, count: 1 }],
+    };
+    const v = buildRegister(r, { filter: 'all', sort: 'name', query: '', readOnly: false });
+    expect(v.headline).toBe('1 of 2 here');
+    expect(v.rows).toMatchObject([{ status: 'here', present: true }, { status: 'held', canCheckIn: false }]);
   });
   test('a held check-in for a booking a re-import removed is still listed, and cannot be checked in', () => {
     const r = buildRegister({ participants: [], conflicts: [{ participantId: 'gone', name: 'Gone Away', reason: 'not-in-roster', queuedAt: null, receivedAt: null, count: 2 }] }, { filter: 'held', sort: 'name', query: '', readOnly: false });
