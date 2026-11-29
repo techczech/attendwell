@@ -5,12 +5,12 @@ import {rmSync,writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {createParticipantGateway} from '../runtime/participant-gateway.ts';
 import {freeLoopbackPort} from '../runtime/process-control.ts';
-import {serviceTestEnv,participantFixtureDir,participantTransport} from '../../tests/service-spawn.ts';
+import {fixtureRegisterCommand} from '../../tests/desktop-fixture-tools.ts';
+import {serviceTestEnv,participantFixtureDir,participantTransport,waitForFixtureService} from '../../tests/service-spawn.ts';
 
 // The real register service (server/start-attendance.ts, as the sidecar runs it) behind the real participant gateway, on
 // this platform's path: a Unix socket in a private folder (macOS), or loopback TCP with a pinned certificate (Windows). The device routes reach the service through the gateway; the organiser
 // routes, the name list and the organiser device routes never do. Fictional data only; nothing leaves 127.0.0.1.
-const entry=path.resolve(import.meta.dir,'../../server/start-attendance.ts');
 const workshopPath=path.resolve(import.meta.dir,'../../examples/workshop.example.json');
 const PUBLIC='https://gentle-example-river-test.trycloudflare.com';
 
@@ -23,19 +23,18 @@ function viaGateway(port:number,method:string,p:string,body?:unknown,extra:Recor
 }
 
 test('through the gateway: device routes and /pair reach the service; organiser routes, /api/names and /api/organiser/* never do',async()=>{
+ const command=fixtureRegisterCommand();
  const dir=participantFixtureDir('aw-gw-svc-');
  const port=await freeLoopbackPort();const local=`http://127.0.0.1:${port}`;
  let participantPort=await freeLoopbackPort();while(participantPort===port)participantPort=await freeLoopbackPort();
  const participant=participantTransport(dir,participantPort);
  writeFileSync(path.join(dir,'service.json'),JSON.stringify({origin:local,users:{}}));
  const bearer=randomBytes(32).toString('base64url');
- const proc=Bun.spawn(['bun',entry],{env:serviceTestEnv({ATTENDANCE_CONFIG_PATH:path.join(dir,'service.json'),ATTENDANCE_DATABASE_PATH:path.join(dir,'db','attendance.sqlite'),
+ const proc=Bun.spawn(command,{env:serviceTestEnv({ATTENDANCE_CONFIG_PATH:path.join(dir,'service.json'),ATTENDANCE_DATABASE_PATH:path.join(dir,'db','attendance.sqlite'),
   ATTENDANCE_WORKSHOP_PATH:workshopPath,ATTENDANCE_PARTICIPANT_ORIGIN:PUBLIC,...participant.env,ATTENDANCE_SECRETS:'stdin',ATTENDANCE_BIND:'127.0.0.1',ATTENDANCE_LISTEN_PORT:String(port)}),stdin:new Blob([JSON.stringify({organiserToken:bearer,...participant.secrets})+'\n']),stdout:'pipe',stderr:'pipe'});
  const g=createParticipantGateway({upstreamTimeoutMs:3000});
  try{
-  const reader=proc.stdout.getReader();let out='';
-  while(!out.includes('Names-only participant listener')){const {done,value}=await reader.read();if(done)throw new Error('Service exited: '+await new Response(proc.stderr).text());out+=new TextDecoder().decode(value);}
-  reader.releaseLock();
+  await waitForFixtureService(proc,'Names-only participant listener');
   const gw=await g.start();g.setUpstream(participant.upstream);
   const org=(method:string,p:string,body?:unknown)=>fetch(local+p,{method,headers:{Authorization:`Bearer ${bearer}`,...(method==='GET'?{}:{Origin:local,'Content-Type':'application/json','X-Attendance-Request':'1'})},body:body===undefined?undefined:JSON.stringify(body)});
   for(const name of ['Imogen Pryce','Lars Eriksson'])expect((await org('POST','/api/add-participant',{name})).status).toBe(200);

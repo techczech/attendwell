@@ -11,6 +11,7 @@
 import {spawn,spawnSync} from 'node:child_process';
 import {readdirSync,statSync,mkdirSync,rmSync,openSync,closeSync,readFileSync,writeFileSync,existsSync,appendFileSync} from 'node:fs';
 import path from 'node:path';
+import {desktopFixturePaths} from '../tests/desktop-fixture-tools.ts';
 
 const [outDir='',...roots]=process.argv.slice(2);
 const timeoutMs=Number(process.env.ATTENDWELL_TEST_FILE_TIMEOUT_MS??240000);
@@ -130,6 +131,9 @@ if(import.meta.main){
  if(!outDir||!roots.length){console.error('Usage: bun scripts/run-tests-per-file.ts <out-dir> <test folder or file>...');process.exit(2);}
  mkdirSync(path.join(outDir,'files'),{recursive:true});
  const files=roots.flatMap(findTestFiles);
+ const tools=desktopFixturePaths();
+ console.log(`Desktop fixture Node: ${tools.node??'(not found on PATH)'}; gateway host: ${tools.gatewayHost}`);
+ console.log(`Register sidecar fixture: ${tools.registerSidecar} (tracked source, Bun: ${tools.bun})`);
  const outcomes:Outcome[]=[];const notes:string[]=[];
  const ci=!!process.env.GITHUB_ACTIONS;
  for(const [i,file] of files.entries()){

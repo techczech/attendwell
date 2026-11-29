@@ -5,7 +5,6 @@ import { Database } from 'bun:sqlite';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { createRuntime } from '../runtime/index.ts';
 import { resourcePaths } from '../runtime/platform.ts';
 import { createRealRuntime, toAppSnapshot } from '../main/real-runtime.ts';
@@ -16,6 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { AttendanceStore } from '../../server/store-attendance.ts';
 import { fixture } from '../../tests/fixtures-attendance.ts';
 import { socketFixtureDir } from '../../tests/socket-fixture.ts';
+import { runFixtureNode } from '../../tests/desktop-fixture-tools.ts';
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -184,8 +184,8 @@ test('readRegister under Node: never creates the register or a side file; sees w
   const file = register(dir);
   for (const f of [`${file}-wal`, `${file}-shm`]) rmSync(f, { force: true });
   const reader = path.resolve(import.meta.dir, '../main/register-reader.ts');
-  const run = (target: string) => spawnSync('node', ['--no-warnings', '--input-type=module', '-e',
-    `const m=await import(${JSON.stringify(pathToFileURL(reader).href)});const r=m.readRegisterFile(${JSON.stringify(target)});console.log(JSON.stringify(r===null?null:{n:r.participants.length,here:r.participants.filter(p=>p.present).map(p=>p.id),held:r.conflicts.length}))`], { encoding: 'utf8' });
+  const run = (target: string) => runFixtureNode('register readback', ['--no-warnings', '--input-type=module', '-e',
+    `const m=await import(${JSON.stringify(pathToFileURL(reader).href)});const r=m.readRegisterFile(${JSON.stringify(target)});console.log(JSON.stringify(r===null?null:{n:r.participants.length,here:r.participants.filter(p=>p.present).map(p=>p.id),held:r.conflicts.length}))`]);
   const before = readdirSync(dir).sort();
   const a = run(file);
   expect(a.stderr).toBe('');
@@ -197,11 +197,12 @@ test('readRegister under Node: never creates the register or a side file; sees w
   expect(readdirSync(dir).sort()).toEqual(before);
   // A service still running on it: the change sits in the write-ahead log, and the read sees it.
   const live = new Database(file);
-  live.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
-  live.query("UPDATE people SET present=1 WHERE id='b'").run();
-  const c = run(file);
-  live.close();
-  expect(JSON.parse(c.stdout)).toEqual({ n: 6, here: ['a', 'b'], held: 1 });
+  try {
+    live.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
+    live.query("UPDATE people SET present=1 WHERE id='b'").run();
+    const c = run(file);
+    expect(JSON.parse(c.stdout)).toEqual({ n: 6, here: ['a', 'b'], held: 1 });
+  } finally { live.close(); }
 }, 20000);
 
 test('Test connection is offered, and says there is no address to test while no check-in is open', async () => {

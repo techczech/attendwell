@@ -2,6 +2,7 @@
 import {mkdirSync,mkdtempSync,rmSync,unlinkSync,rmdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {socketFixtureDir} from './socket-fixture.ts';
+import {fixtureChildFailure,fixtureRegisterCommand} from './desktop-fixture-tools.ts';
 import {join} from 'node:path';
 import {createParticipantTls,participantTlsSecrets,pinnedStatus} from '../desktop/runtime/participant-tls.ts';
 
@@ -14,6 +15,25 @@ export function serviceTestEnv(extra:Record<string,string>={}):Record<string,str
  if(process.platform==='win32'){for(const [k,v] of Object.entries(process.env))if(v!==undefined&&WINDOWS_KEEP.includes(k.toUpperCase()))env[k]=v;}
  else env.PATH=process.env.PATH??'';
  return {...env,...extra};
+}
+
+// Use the real service's readiness line. If it exits first, keep the status and original stderr.
+export async function waitForFixtureService(proc:Bun.Subprocess<unknown,'pipe','pipe'>,marker:string):Promise<string>{
+ const reader=proc.stdout.getReader();
+ const decoder=new TextDecoder();
+ let out='';
+ try{
+  while(!out.includes(marker)){
+   const {done,value}=await reader.read();
+   if(done){
+    const stderr=await new Response(proc.stderr).text();
+    const [bun,fixture]=fixtureRegisterCommand();
+    throw fixtureChildFailure(`register sidecar (${bun} ${fixture})`,{status:await proc.exited,signal:proc.signalCode,stderr});
+   }
+   out+=decoder.decode(value,{stream:true});
+  }
+  return out;
+ }finally{reader.releaseLock();}
 }
 
 // Where the service's participant listener goes, as the desktop app sets it on this platform: macOS (and Linux) a Unix
