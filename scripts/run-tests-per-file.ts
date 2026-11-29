@@ -7,11 +7,13 @@
 // A file that crashed or ran out of time names the last test that finished and the test declared after it.
 // Usage: bun scripts/run-tests-per-file.ts <out-dir> <test folder or file>...
 //   ATTENDWELL_TEST_FILE_TIMEOUT_MS  time limit per file (default 240000)
-// Exit code: 0 when every file ran and nothing failed; 1 otherwise.
+//   ATTENDWELL_TEST_BASELINE  optional JSON array of {file,name,before,cause}, with prior evidence supplied by the caller
+// Writes junit.xml, per-file output and run-summary.json. Exits 1 for any run failure or unexercised reproduced case.
 import {spawn,spawnSync} from 'node:child_process';
 import {readdirSync,statSync,mkdirSync,rmSync,openSync,closeSync,readFileSync,writeFileSync,existsSync,appendFileSync} from 'node:fs';
 import path from 'node:path';
 import {desktopFixturePaths} from '../tests/desktop-fixture-tools.ts';
+import {compareBaseline,readBaseline,reportedCases} from './test-run-summary.ts';
 
 const [outDir='',...roots]=process.argv.slice(2);
 const timeoutMs=Number(process.env.ATTENDWELL_TEST_FILE_TIMEOUT_MS??240000);
@@ -96,7 +98,11 @@ function killTree(pid:number|undefined){
  try{process.kill(-pid,'SIGKILL')}catch{}
 }
 
-type Outcome={file:string;suites:string;tests:number;failures:number;skipped:number;note:string|null};
+type Outcome={
+ file:string;suites:string;tests:number;failures:number;skipped:number;note:string|null;
+ cases:ReturnType<typeof reportedCases>;usableReport:boolean;
+ exitCode:number|null;signal:string|null;crashed:boolean;timedOut:boolean;
+};
 const attr=(tag:string,name:string)=>Number(new RegExp(`\\b${name}="([^"]*)"`).exec(tag)?.[1]??0);
 // A file passes only when its child exited normally with code 0, was not killed by a signal or timed out, did not
 // crash Bun, and left a well-formed report. Any other case is a failure, and an exit-status failure is added to
@@ -106,30 +112,37 @@ function outcomeOf(file:string,run:Run):{ok:boolean;outcome:Outcome}{
  let src:string|null=null;try{src=readFileSync(file,'utf8')}catch{}
  const hasReport=!!run.report&&/<testsuites\b/.test(run.report);
  // A timed-out or crashed file's report is partial; it is not counted.
- const usable=hasReport&&!run.timedOut&&!crashed(run.log);
+ const bunCrashed=crashed(run.log);
+ const usable=hasReport&&!run.timedOut&&!bunCrashed;
+ const receipt={
+  file:name,cases:reportedCases(run.log),usableReport:usable,exitCode:run.code,
+  signal:run.signal,crashed:bunCrashed,timedOut:run.timedOut,
+ };
  const top=usable?/<testsuites\b[^>]*>/.exec(run.report!)?.[0]??'':'';
  const childSuites=usable?/<testsuites\b[^>]*>([\s\S]*)<\/testsuites>/.exec(run.report!)?.[1]??'':'';
  const childTests=attr(top,'tests'),childFailures=attr(top,'failures'),childSkipped=attr(top,'skipped');
  const exitWord=run.signal?`killed by signal ${run.signal}`:`exited with code ${run.code}`;
- const stopped=run.timedOut||crashed(run.log)?` (${whereItStopped(run.log,src)})`:'';
- const why=crashed(run.log)?`crashed Bun${stopped}`
+ const stopped=run.timedOut||bunCrashed?` (${whereItStopped(run.log,src)})`:'';
+ const why=bunCrashed?`crashed Bun${stopped}`
   :run.timedOut?`did not finish within ${Math.round(timeoutMs/1000)} s${stopped}`
   :run.signal?`was ${exitWord}`
   :run.code!==0?`${exitWord}`
   :!hasReport?`wrote no valid report (${exitWord})`
   :null;
  if(why===null){
-  return {ok:true,outcome:{file:name,suites:childSuites,tests:childTests,failures:childFailures,skipped:childSkipped,note:null}};
+  return {ok:true,outcome:{...receipt,suites:childSuites,tests:childTests,failures:childFailures,skipped:childSkipped,note:null}};
  }
  const tail=run.log.split(/\r?\n/).slice(-40).join('\n');
  const failureSuite=`<testsuite name="${xmlEscape(name)}" file="${xmlEscape(name)}" tests="1" failures="1" skipped="0"><testcase name="${xmlEscape(`the test file ${why}`)}" classname="" file="${xmlEscape(name)}" line="0"><failure message="${xmlEscape(why)}">${xmlEscape(tail)}</failure></testcase></testsuite>`;
  const suites=childSuites.trim()?`${childSuites.trim()}\n${failureSuite}`:failureSuite;
- return {ok:false,outcome:{file:name,suites,tests:childTests+1,failures:childFailures+1,skipped:childSkipped,note:why}};
+ return {ok:false,outcome:{...receipt,suites,tests:childTests+1,failures:childFailures+1,skipped:childSkipped,note:why}};
 }
 
 if(import.meta.main){
  if(!outDir||!roots.length){console.error('Usage: bun scripts/run-tests-per-file.ts <out-dir> <test folder or file>...');process.exit(2);}
  mkdirSync(path.join(outDir,'files'),{recursive:true});
+ const baselineFile=process.env.ATTENDWELL_TEST_BASELINE;
+ const baseline=baselineFile?readBaseline(baselineFile):[];
  const files=roots.flatMap(findTestFiles);
  const tools=desktopFixturePaths();
  console.log(`Desktop fixture Node: ${tools.node??'(not found on PATH)'}; gateway host: ${tools.gatewayHost}`);
@@ -148,6 +161,9 @@ if(import.meta.main){
    if(result.ok)notes.push(`${result.outcome.file}: the second run finished.`);
   }
   if(!result.ok)notes.push(`${result.outcome.file}: ${result.outcome.note}.`);
+  for(const test of result.outcome.cases){
+   if(test.fixture)notes.push(`${result.outcome.file} > ${test.name}: ${test.fixture.kind}. ${test.fixture.detail}`);
+  }
   outcomes.push(result.outcome);
   console.log(ci?`::group::${result.outcome.file}`:`--- ${result.outcome.file}`);
   console.log(run.log.trimEnd());
@@ -156,8 +172,20 @@ if(import.meta.main){
  const sum=(k:'tests'|'failures'|'skipped')=>outcomes.reduce((n,o)=>n+o[k],0);
  const merged=`<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="bun test (per file)" tests="${sum('tests')}" failures="${sum('failures')}" skipped="${sum('skipped')}">\n${outcomes.map(o=>o.suites.trim()).join('\n')}\n</testsuites>\n`;
  writeFileSync(path.join(outDir,'junit.xml'),merged);
- const lines=[`Ran ${files.length} test files one at a time: ${sum('tests')} tests, ${sum('failures')} failed, ${sum('skipped')} skipped.`,...(notes.length?['',...notes]:[])];
+ const comparison=compareBaseline(baseline,outcomes);
+ const unexercised=comparison.some(row=>row.verdict==='not exercised in this run');
+ const exitCode=sum('failures')||outcomes.some(o=>o.note)||unexercised?1:0;
+ const summary={
+  exitCode,totals:{files:files.length,tests:sum('tests'),failures:sum('failures'),skipped:sum('skipped')},
+  files:outcomes.map(({suites,...receipt})=>receipt),baseline:comparison,
+ };
+ writeFileSync(path.join(outDir,'run-summary.json'),JSON.stringify(summary,null,2)+'\n');
+ const lines=[
+  `Ran ${files.length} test files one at a time: ${sum('tests')} tests, ${sum('failures')} failed, ${sum('skipped')} skipped.`,
+  ...(notes.length?['',...notes]:[]),
+  ...(comparison.length?['','Baseline comparison:',...comparison.map(row=>`  ${row.verdict}: ${row.file} > ${row.name}`)]:[]),
+ ];
  console.log(lines.join('\n'));
  if(process.env.GITHUB_STEP_SUMMARY)appendFileSync(process.env.GITHUB_STEP_SUMMARY,['```',...lines,'```',''].join('\n'));
- process.exit(sum('failures')||outcomes.some(o=>o.note)?1:0);
+ process.exit(exitCode);
 }
