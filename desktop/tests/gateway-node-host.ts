@@ -5,12 +5,14 @@
 // gateway and prints `CLOSED <port> <upstream>` (both null once closed); `start` starts it again and prints `PORT <n>`.
 import {createParticipantGateway} from '../runtime/participant-gateway.ts';
 
+// Let startup errors reach Node's normal stderr and nonzero exit. Once ready, record escaped errors so
+// the client-abort tests can assert there were none.
+const g=createParticipantGateway();
+const upstream=JSON.parse(process.argv[2]);
+const port=await g.start();
+if(upstream)g.setUpstream(upstream);
 process.on('uncaughtException',e=>process.stdout.write(`ESCAPE uncaughtException: ${e?.message}\n`));
 process.on('unhandledRejection',e=>process.stdout.write(`ESCAPE unhandledRejection: ${(e as Error)?.message??e}\n`));
-const g=createParticipantGateway();
-const port=await g.start();
-const upstream=JSON.parse(process.argv[2]);
-if(upstream)g.setUpstream(upstream);
 process.stdout.write(`PORT ${port}\n`);
 let pending='';let queue=Promise.resolve();
 process.stdin.on('data',d=>{
