@@ -5,11 +5,39 @@ import {
   type RegisterFilter, type RegisterRow, type RegisterSort, type RegisterView,
 } from '../../shared/register-model.ts';
 import type { RepairBanner } from '../../shared/devices-model.ts';
+import type { WorkshopSummary } from '../../shared/runtime-types.ts';
 import type { SessionPhase } from '../../shared/session-model.ts';
+import { timeRange } from '../../shared/workshops.ts';
+import { formatWorkshopDate } from '../../../src/workshop-format.ts';
 import { Icon } from './icons.tsx';
 import { Keys } from './Keys.tsx';
 
 export interface RegisterUi { filter: RegisterFilter; sort: RegisterSort; query: string; selectedId: string | null }
+
+/** The web register's two print columns, using the desktop register's already filtered and ordered rows. */
+export function RegisterPrint({ workshop, rows }: { workshop: WorkshopSummary; rows: readonly RegisterRow[] }): JSX.Element {
+  const when = [formatWorkshopDate(workshop.date), timeRange(workshop.startTime, workshop.endTime)].filter(Boolean).join(' · ');
+  return (
+    <section className="register-print">
+      <header>
+        <p>{when}</p>
+        <h1>{workshop.title}</h1>
+        <p>Session {workshop.id}</p>
+      </header>
+      <table>
+        <caption>{rows.length} {rows.length === 1 ? 'record' : 'records'} shown</caption>
+        <tbody>
+          {rows.map((row) => (
+            <tr key={row.id}>
+              <td><strong>{row.name}</strong>{row.present ? ' — checked in' : ''}</td>
+              <td>{STATUS_LABELS[row.status]}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}
 
 export interface RegisterPanelProps {
   view: RegisterView;

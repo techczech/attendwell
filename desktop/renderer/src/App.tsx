@@ -20,7 +20,7 @@ import { NewWorkshopSheet, NotesSheet } from './Sheets.tsx';
 import { SessionScreen, sessionStatusText } from './SessionScreen.tsx';
 import { PairSheet } from './PairSheet.tsx';
 import { AddPersonSheet, EndConfirmSheet, QuitConfirmSheet, RenameSheet, ReviewSheet, RevokeSheet } from './SessionSheets.tsx';
-import type { RegisterUi } from './RegisterPanel.tsx';
+import { RegisterPrint, type RegisterUi } from './RegisterPanel.tsx';
 import { ImportNamesSheet, PasteNamesSheet, RecoverySheet } from './NamesSheets.tsx';
 import { StatusBar } from './StatusBar.tsx';
 import { updateActionsFor } from './updateActions.ts';
@@ -270,6 +270,9 @@ export function App(): JSX.Element | null {
   const liveCounts = sv?.roster && sv.workshopId === snap.runtime.workshopId ? register.counts : null;
   return (
     <div className="app">
+      {view === 'session' && sv?.roster && sessionWorkshop && sv.workshopId === sessionWorkshop.id ? (
+        <RegisterPrint workshop={sessionWorkshop} rows={register.rows} />
+      ) : null}
       {view === 'first-run' ? (
         <FirstRun registersFolder={snap.registersFolder} home={snap.home} today={snap.today} platform={snap.platform}
           onDone={(id) => { setSessionId(id); setView('session'); }} />
