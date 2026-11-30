@@ -34,6 +34,9 @@ function seed(w, participants, conflicts = []) {
   writeFileSync(join(folder, 'register.json'), JSON.stringify({ participants, conflicts }));
 }
 seed(workshop, people, conflicts);
+const secondWorkshop = { ...workshop, id: 'fictional-second', title: 'Fictional Ink Lab' };
+const secondPerson = person('second', 'Different Workshop');
+seed(secondWorkshop, [secondPerson]);
 
 const app = await electron.launch({
   args: [root, '--use-mock-keychain'], cwd: root,
@@ -51,8 +54,33 @@ try {
   await page.locator('#wf-title').fill('Fictional Setup Workshop');
   await page.getByRole('button', { name: 'Create workshop' }).click();
   await page.getByRole('button', { name: 'Start check-in' }).waitFor();
-  await page.keyboard.press('Meta+Shift+K');
-  await page.getByRole('dialog', { name: 'Go to workshop' }).getByText(workshop.title, { exact: true }).click();
+  const chooseWorkshop = async (title) => {
+    await page.keyboard.press('Meta+Shift+K');
+    await page.getByRole('dialog', { name: 'Go to workshop' }).getByText(title, { exact: true }).click();
+  };
+  // Install the destination before dispatching any print command. It never reaches the OS.
+  await page.evaluate(() => {
+    window.printCalls = [];
+    window.print = () => {
+      window.printCalls.push(document.querySelector('.register-print')?.textContent);
+    };
+  });
+  const nativePrint = (click = false) => app.evaluate(({ Menu, BrowserWindow }, click) => {
+    const item = Menu.getApplicationMenu().items.find((m) => m.label === 'File')
+      ?.submenu.items.find((entry) => entry.label === 'Print the register…');
+    if (click && item?.enabled) item.click(item, BrowserWindow.getAllWindows()[0], {});
+    return item ? { enabled: item.enabled, accelerator: item.accelerator } : null;
+  }, click);
+  const openPrintPalette = async () => {
+    await page.keyboard.press('Meta+Shift+P');
+    const palette = page.getByRole('dialog', { name: 'Command palette' });
+    await palette.getByRole('textbox').fill('Print the register');
+    return palette.getByRole('option', { name: /Print the register/ });
+  };
+  assert.deepEqual(await nativePrint(), { enabled: false, accelerator: 'Cmd+P' });
+  assert.equal(await (await openPrintPalette()).getAttribute('aria-disabled'), 'true');
+  await page.keyboard.press('Escape');
+  await chooseWorkshop(workshop.title);
 
   const screen = page.getByRole('region', { name: 'Register', exact: true });
   const print = page.locator('.register-print');
@@ -85,6 +113,49 @@ try {
   await assertRows([['Cancel Cloud', 'Cancelled'], ['Pending Cloud', 'Not yet'], ['Walkin Cloud', 'Walk-in']]);
   assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => w.isVisible())), false);
   console.log('PASS print projection follows the past register’s search, tab, sort and statuses');
+
+  const calls = () => page.evaluate(() => window.printCalls);
+  const waitForCalls = (n) => page.waitForFunction((count) => window.printCalls.length === count, n);
+  const prior = await print.textContent();
+  const printCommand = await openPrintPalette();
+  assert.equal(await printCommand.getAttribute('aria-disabled'), 'false');
+  await printCommand.click();
+  await waitForCalls(1);
+
+  // Cmd-P also works while focus is in the register search field.
+  await search.focus();
+  await page.keyboard.press('Meta+p');
+  await waitForCalls(2);
+  assert.deepEqual(await nativePrint(true), { enabled: true, accelerator: 'Cmd+P' });
+  await waitForCalls(3);
+  assert.deepEqual(await calls(), [prior, prior, prior]);
+
+  // Hold a switch before the main process changes its session. The visible old register is still behind the picker.
+  await app.evaluate(({ ipcMain }) => {
+    const channel = 'attendwell:open-workshop';
+    const handle = ipcMain._invokeHandlers.get(channel);
+    ipcMain.removeHandler(channel);
+    ipcMain.handle(channel, async (...args) => {
+      await new Promise((release) => { globalThis.finishPrintSwitch = release; });
+      return handle(...args);
+    });
+  });
+  await chooseWorkshop(secondWorkshop.title);
+  await page.getByRole('dialog', { name: 'Go to workshop' }).waitFor({ state: 'detached' });
+  assert.deepEqual(await nativePrint(true), { enabled: true, accelerator: 'Cmd+P' });
+  // Wait for the renderer to receive any queued menu command before completing the switch.
+  await page.evaluate(() => window.attendwell.sessionView());
+  assert.equal((await calls()).length, 3, 'Print cannot dispatch the old workshop while a switch is pending');
+  await app.evaluate(() => globalThis.finishPrintSwitch());
+
+  await screen.getByText(secondPerson.name, { exact: true }).waitFor();
+  await assertRows([[secondPerson.name, 'Not yet']]);
+  assert.deepEqual(await nativePrint(true), { enabled: true, accelerator: 'Cmd+P' });
+  await waitForCalls(4);
+  const second = (await calls()).at(-1);
+  assert.match(second, /Fictional Ink Lab.*Different Workshop/s);
+  assert.doesNotMatch(second, /Fictional Paper Lab|Cancel Cloud|Walkin Cloud|Pending Cloud|Held Moon/);
+  console.log('PASS File menu, palette and Cmd-P dispatch the viewed register and suppress empty and in-flight workshop switches');
   console.log(run);
 } finally {
   await app.close();

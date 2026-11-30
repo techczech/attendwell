@@ -56,7 +56,7 @@ export const IDLE_CTX: CommandCtx = {
 };
 
 type Avail = 'always' | 'setup' | 'selection' | 'later' | 'idle' | 'example' | 'whats-new' | 'workshops'
-  | 'register' | 'check-in' | 'undo' | 'held' | 'held-check-in' | 'add' | 'pair' | 'pair-again' | 'device' | 'address' | 'retry' | 'end' | 'reopen' | 'export' | 'review'
+  | 'register' | 'check-in' | 'undo' | 'held' | 'held-check-in' | 'add' | 'pair' | 'pair-again' | 'device' | 'address' | 'retry' | 'end' | 'reopen' | 'has-people' | 'review'
   | 'names' | 'recovery';
 
 const REASONS = {
@@ -70,7 +70,7 @@ const REASONS = {
   noWorkshops: 'There are no workshops yet.',
 } as const;
 
-const SESSION_KINDS: ReadonlySet<Avail> = new Set(['register', 'check-in', 'undo', 'held', 'held-check-in', 'add', 'pair', 'pair-again', 'device', 'address', 'retry', 'end', 'reopen', 'export', 'review']);
+const SESSION_KINDS: ReadonlySet<Avail> = new Set(['register', 'check-in', 'undo', 'held', 'held-check-in', 'add', 'pair', 'pair-again', 'device', 'address', 'retry', 'end', 'reopen', 'has-people', 'review']);
 
 function notOpen(s: SessionCtx): string {
   return s.phase === 'ready' ? 'Start check-in first.' : s.phase === 'closed' || s.phase === 'past' ? 'Check-in is closed. Reopen check-in first.' : 'The register is not answering yet.';
@@ -103,7 +103,7 @@ function sessionReason(kind: Avail, c: CommandCtx): string | null {
     case 'reopen':
       if (s.phase !== 'closed' && s.phase !== 'past' && s.phase !== 'ready') return 'Check-in is already open.';
       return s.otherLive ? "Another workshop's check-in is open. End it first." : null;
-    case 'export': return s.hasPeople ? null : 'The register has no people yet.';
+    case 'has-people': return s.hasPeople ? null : 'The register has no people yet.';
     case 'review': return s.hasPresent ? null : 'Nobody is checked in yet.';
     default: return null;
   }
@@ -184,7 +184,7 @@ export const COMMAND_ROWS: readonly Row[] = [
   { id: 'register.sort', menu: 'View', cheat: 'Register', label: 'Change sort order', key: '', icon: 'arrow-down-up', avail: 'register' },
   { id: 'register.next', menu: 'View', cheat: 'Register', label: 'Next person', key: '↓', icon: 'chevron-down', avail: 'register', scope: 'register', noMenu: 'Repeat movement key' },
   { id: 'register.previous', menu: 'View', cheat: 'Register', label: 'Previous person', key: '↑', icon: 'chevron-up', avail: 'register', scope: 'register', noMenu: 'Repeat movement key' },
-  { id: 'register.print', menu: 'Session', cheat: 'Register', label: 'Print the register…', key: '', icon: 'printer', avail: 'later' },
+  { id: 'register.print', menu: 'File', cheat: 'Register', label: 'Print the register…', key: '⌘P', icon: 'printer', avail: 'has-people', fixed: true, typing: true },
   { id: 'held.check-in', menu: 'Session', cheat: 'Register', label: 'Check in (held for review)', key: '', icon: 'check', avail: 'held-check-in', noMenu: 'Needs a selected held row: Actions for the selection (⌘K) only' },
   { id: 'held.keep-not-checked-in', menu: 'Session', cheat: 'Register', label: 'Keep not checked in', key: '', icon: 'user-x', avail: 'held', noMenu: 'Needs a selected held row: Actions for the selection (⌘K) only' },
   // Session
@@ -193,7 +193,7 @@ export const COMMAND_ROWS: readonly Row[] = [
   { id: 'connection.copy-address', menu: 'Session', cheat: 'Session', label: 'Copy check-in address', key: '⌘⌥C', icon: 'copy', avail: 'address' },
   { id: 'connection.retry', menu: 'Session', cheat: 'Session', label: 'Retry connection', key: '⌘⇧R', icon: 'rotate-cw', avail: 'retry' },
   { id: 'review.email', menu: 'Session', cheat: 'Session', label: 'Email review…', key: '⌘E', icon: 'mail', avail: 'review' },
-  { id: 'export.csv', menu: 'Session', cheat: 'Session', label: 'Export CSV…', key: '⌘⇧E', icon: 'file-down', avail: 'export' },
+  { id: 'export.csv', menu: 'Session', cheat: 'Session', label: 'Export CSV…', key: '⌘⇧E', icon: 'file-down', avail: 'has-people' },
   { id: 'checkin.end', menu: 'Session', cheat: 'Session', label: 'End check-in', key: '', icon: 'power', avail: 'end' },
   { id: 'checkin.reopen', menu: 'Session', cheat: 'Session', label: 'Reopen check-in', key: '', icon: 'rotate-ccw', avail: 'reopen' },
   // Devices
@@ -209,8 +209,7 @@ export const COMMAND_ROWS: readonly Row[] = [
   { id: 'import-settings', menu: 'App', cheat: 'App', label: 'Import Settings…', key: '', icon: 'upload', avail: 'always' },
 ];
 
-/** ⌘P (inspector) is reserved by the estate and unbound here: no journey needs an inspector. */
-export const UNBOUND_RESERVED = ['⌘P'] as const;
+export const UNBOUND_RESERVED: readonly string[] = [];
 
 /** The frame commands the package supplies; they are merged with the rows above and may only change label and icon. */
 const FRAME = new Set(['settings', 'cheat', 'export-settings', 'import-settings']);

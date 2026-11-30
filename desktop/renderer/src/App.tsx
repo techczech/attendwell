@@ -56,6 +56,8 @@ export function App(): JSX.Element | null {
   const [recent, setRecent] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem('aw.recent') ?? '[]') as string[]; } catch { return []; } });
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const started = useRef(false);
+  const pendingWorkshopOpens = useRef(0);
+  const lastOpenedWorkshopId = useRef<string | null>(null);
 
   useEffect(() => {
     void api.state().then((s) => setSnap(s));
@@ -90,6 +92,8 @@ export function App(): JSX.Element | null {
     () => buildRegister(sv?.roster ?? { participants: [], conflicts: [] }, { filter: ui.filter, sort: ui.sort, query: ui.query, readOnly }),
     [sv?.roster, ui.filter, ui.sort, ui.query, readOnly],
   );
+  const sessionWorkshop = snap ? allWorkshops(snap.listing).find((w) => w.id === sessionId) ?? null : null;
+  const printWorkshop = view === 'session' && sv?.roster && sv.workshopId === sessionWorkshop?.id ? sessionWorkshop : null;
   const selection: SessionSelection = useMemo(() => {
     const row = register.rows.find((r) => r.id === ui.selectedId);
     const dev = sv?.devices?.devices.find((d) => d.id === deviceId);
@@ -131,10 +135,16 @@ export function App(): JSX.Element | null {
   }, [view]);
   const open = useCallback(async (id: string) => {
     setOverlay(null);
-    const r = await api.openWorkshop(id);
-    if (!r.ok) { flash(r.error); return; }
-    setSessionId(id);
-    setView('session');
+    pendingWorkshopOpens.current += 1;
+    try {
+      const r = await api.openWorkshop(id);
+      if (!r.ok) { flash(r.error); return; }
+      lastOpenedWorkshopId.current = id;
+      setSessionId(id);
+      setView('session');
+    } finally {
+      pendingWorkshopOpens.current -= 1;
+    }
   }, [flash]);
 
   // The sheet shows a refusal from the register itself (its error state, with Try again). A refusal before any code was asked for
@@ -182,6 +192,14 @@ export function App(): JSX.Element | null {
     if (!def) return;
     const why = def.available ? def.available(ctx) : null;
     if (why) { flash(`${def.label}: ${why}`); return; }
+    if (id === 'register.print') {
+      // A menu event can arrive while opening another workshop is still in flight.
+      if (!printWorkshop || pendingWorkshopOpens.current > 0) return;
+      if (lastOpenedWorkshopId.current && lastOpenedWorkshopId.current !== printWorkshop.id) return;
+      setOverlay(null);
+      window.print();
+      return;
+    }
     setRecent((r) => { const n = [id, ...r.filter((x) => x !== id)].slice(0, 6); try { localStorage.setItem('aw.recent', JSON.stringify(n)); } catch { /* storage off */ } return n; });
     switch (id) {
       case 'app.palette': setOverlay({ kind: 'palette', scope: 'all' }); return;
@@ -231,7 +249,7 @@ export function App(): JSX.Element | null {
       case 'workshop.reveal': setOverlay(null); if (selectedId) void api.runCommand(id, selectedId); return;
       default: setOverlay(null); void api.runCommand(id, arg); void api.noteRan(id);
     }
-  }, [snap, view, ctx, selectedId, flash, showAll, open, ui, register.rows, sv, deviceId, act, setUi, withWorkshop, chooseNamesFile]);
+  }, [snap, view, ctx, printWorkshop, selectedId, flash, showAll, open, ui, register.rows, sv, deviceId, act, setUi, withWorkshop, chooseNamesFile]);
 
   // The one key handler: the registry decides what a key does.
   const runRef = useRef(run);
@@ -261,8 +279,6 @@ export function App(): JSX.Element | null {
 
   if (!snap || !view) return null;
   const folderPath = snap.registersFolderPath;
-  const live = allWorkshops(snap.listing);
-  const sessionWorkshop = live.find((w) => w.id === sessionId) ?? null;
   const gs = getStartedButton({ setupDone: snap.setupDone, exampleOpened: snap.exampleOpened, exampleRemoved: snap.exampleRemoved, hiddenSetting: snap.getStartedHidden });
   const statusLeft = view === 'session' && sessionId ? sessionStatusText(folderPath, snap.home, sessionId) : view === 'first-run' ? 'Not set up yet'
     : `${shortPath(folderPath, snap.home)} · ${countWorkshops(snap.listing) === 0 ? 'empty' : `${countWorkshops(snap.listing)} workshops`}`;
@@ -270,9 +286,7 @@ export function App(): JSX.Element | null {
   const liveCounts = sv?.roster && sv.workshopId === snap.runtime.workshopId ? register.counts : null;
   return (
     <div className="app">
-      {view === 'session' && sv?.roster && sessionWorkshop && sv.workshopId === sessionWorkshop.id ? (
-        <RegisterPrint workshop={sessionWorkshop} rows={register.rows} />
-      ) : null}
+      {printWorkshop ? <RegisterPrint workshop={printWorkshop} rows={register.rows} /> : null}
       {view === 'first-run' ? (
         <FirstRun registersFolder={snap.registersFolder} home={snap.home} today={snap.today} platform={snap.platform}
           onDone={(id) => { setSessionId(id); setView('session'); }} />
