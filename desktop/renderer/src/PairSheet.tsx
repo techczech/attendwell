@@ -1,17 +1,11 @@
 // The pairing sheet (Kiosk laptop states): the QR is drawn here from the code, never fetched; the countdown follows the register's clock.
-import QRCode from 'qrcode';
+import { drawQr } from '../../shared/qr-code.ts';
 import { useEffect, useMemo, useRef } from 'react';
 import { PAIR_STEPS, pairingMessage, pairingView, type PairingState } from '../../shared/pairing-model.ts';
 import { Icon } from './icons.tsx';
 
 export function QrCode({ text, blurred }: { text: string; blurred?: boolean }): JSX.Element {
-  const { size, path } = useMemo(() => {
-    const q = QRCode.create(text, { errorCorrectionLevel: 'M' });
-    const n = q.modules.size;
-    const parts: string[] = [];
-    for (let y = 0; y < n; y += 1) for (let x = 0; x < n; x += 1) if (q.modules.data[y * n + x]) parts.push(`M${x + 4} ${y + 4}h1v1h-1z`);
-    return { size: n + 8, path: parts.join('') };
-  }, [text]);
+  const { size, path } = useMemo(() => drawQr(text), [text]);
   return (
     <svg className={`qr ${blurred ? 'blurred' : ''}`} viewBox={`0 0 ${size} ${size}`} role="img" aria-label="Pairing code as a QR code" shapeRendering="crispEdges">
       <rect width={size} height={size} fill="#fff" />
