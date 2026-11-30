@@ -94,6 +94,8 @@ export function App(): JSX.Element | null {
   );
   const sessionWorkshop = snap ? allWorkshops(snap.listing).find((w) => w.id === sessionId) ?? null : null;
   const printWorkshop = view === 'session' && sv?.roster && sv.workshopId === sessionWorkshop?.id ? sessionWorkshop : null;
+  const printWorkshopId = printWorkshop?.id;
+  const shownRows = printWorkshopId ? register.rows.length : 0;
   const selection: SessionSelection = useMemo(() => {
     const row = register.rows.find((r) => r.id === ui.selectedId);
     const dev = sv?.devices?.devices.find((d) => d.id === deviceId);
@@ -105,10 +107,16 @@ export function App(): JSX.Element | null {
     view, workshopCount: countWorkshops(snap.listing), selectedWorkshop: view === 'library' && selectedId !== null,
     liveSession: snap.runtime.session !== 'idle', exampleOffered: snap.exampleId !== null && !snap.exampleRemoved,
     whatsNewAvailable: snap.update.whatsNew !== null,
-    session: view === 'session' && sv ? sessionCtxOf(sv, selection) : null,
-  }), [snap, view, selectedId, sv, selection]);
+    session: view === 'session' && sv ? sessionCtxOf(sv, selection, shownRows) : null,
+  }), [snap, view, selectedId, sv, selection, shownRows]);
+  const printReason = registry.byId('register.print')!.available!(ctx);
 
-  useEffect(() => { if (view) void api.reportView({ view, selectedWorkshop: ctx.selectedWorkshop, selection }); }, [view, ctx.selectedWorkshop, selectionKey]);
+  useEffect(() => {
+    if (view) void api.reportView({
+      view, selectedWorkshop: ctx.selectedWorkshop, selection,
+      ...(printWorkshopId ? { register: { workshopId: printWorkshopId, shownRows } } : {}),
+    });
+  }, [view, ctx.selectedWorkshop, selectionKey, printWorkshopId, shownRows]);
   useEffect(() => { if (snap) document.documentElement.style.setProperty('--base', `${TEXT_SIZE_PX[snap.textSize] ?? 13}px`); }, [snap?.textSize]);
 
   const flash = useCallback((text: string) => {
@@ -190,12 +198,15 @@ export function App(): JSX.Element | null {
     if (!snap || !view) return;
     const def = registry.byId(id);
     if (!def) return;
+    // Menu, shortcut and button events can arrive before the new workshop is on screen.
+    if (id === 'register.print' && (pendingWorkshopOpens.current > 0
+      || (view === 'session' && (sv?.workshopId !== sessionId || (lastOpenedWorkshopId.current && lastOpenedWorkshopId.current !== sessionId))))) {
+      flash('The register is still opening.');
+      return;
+    }
     const why = def.available ? def.available(ctx) : null;
     if (why) { flash(`${def.label}: ${why}`); return; }
     if (id === 'register.print') {
-      // A menu event can arrive while opening another workshop is still in flight.
-      if (!printWorkshop || pendingWorkshopOpens.current > 0) return;
-      if (lastOpenedWorkshopId.current && lastOpenedWorkshopId.current !== printWorkshop.id) return;
       setOverlay((current) => current?.kind === 'palette' ? null : current);
       window.print();
       return;
@@ -249,7 +260,7 @@ export function App(): JSX.Element | null {
       case 'workshop.reveal': setOverlay(null); if (selectedId) void api.runCommand(id, selectedId); return;
       default: setOverlay(null); void api.runCommand(id, arg); void api.noteRan(id);
     }
-  }, [snap, view, ctx, printWorkshop, selectedId, flash, showAll, open, ui, register.rows, sv, deviceId, act, setUi, withWorkshop, chooseNamesFile]);
+  }, [snap, view, ctx, sessionId, selectedId, flash, showAll, open, ui, register.rows, sv, deviceId, act, setUi, withWorkshop, chooseNamesFile]);
 
   // The one key handler: the registry decides what a key does.
   const runRef = useRef(run);
@@ -302,13 +313,13 @@ export function App(): JSX.Element | null {
           onHide={() => void api.setGetStartedHidden(true)} onLibrary={showAll} />
       ) : (
         sv ? (
-          <SessionScreen sv={sv} workshop={sessionWorkshop} register={register} ui={ui} selectedDeviceId={deviceId} searchTick={regSearchTick} bindings={snap.bindings} platform={snap.platform} now={now}
+          <SessionScreen sv={sv} workshop={sessionWorkshop} register={register} ui={ui} selectedDeviceId={deviceId} searchTick={regSearchTick} bindings={snap.bindings} platform={snap.platform} now={now} printReason={printReason}
             actions={{
               onUi: setUi, onShowAll: showAll, onStart: () => void act({ kind: 'start' }), onEnd: () => setOverlay({ kind: 'end' }), onReopen: () => void act({ kind: 'start' }),
               onAdd: () => setOverlay({ kind: 'add-person' }), onPair: startPair, onCopyAddress: () => void act({ kind: 'copy', what: 'address' }, 'Check-in address copied'),
               onRetry: () => void act({ kind: 'retry' }),
               onWindow: (action) => void act({ kind: 'window', action }, action === 'close' ? 'Check-in on the iPad is closed.' : 'Check-in on the iPad is open.'), onMark: (id, present) => void act({ kind: 'mark', id, present }),
-              onResolve: (id, action) => void act({ kind: 'resolve', id, action }), onExport: () => void exportCsv(), onReview: () => setOverlay({ kind: 'review' }),
+              onResolve: (id, action) => void act({ kind: 'resolve', id, action }), onExport: () => void exportCsv(), onPrint: () => run('register.print'), onReview: () => setOverlay({ kind: 'review' }),
               onSelectDevice: setDeviceId, onRenameDevice: (id) => setOverlay({ kind: 'rename', id }), onRevokeDevice: (id) => setOverlay({ kind: 'revoke', id }),
               onDismissHold: (id) => void act({ kind: 'dismiss-hold', id }), onChooseFolder: () => void api.chooseFolder().then((p) => { if (p) void api.setRegistersFolder(p); }),
               onPasteNames: () => run('names.paste'), onImportNames: () => run('names.import'), onImportRecovery: () => run('ipad.import-recovery'),

@@ -57,6 +57,8 @@ export interface RegisterPanelProps {
   onResolve(id: string, action: 'check-in' | 'dismiss'): void;
   onRepair(): void;
   onExport(): void;
+  printReason: string | null;
+  onPrint(): void;
   onReview(): void;
   /** Name lists can be added now (any phase but closing). */
   canAddNames: boolean;
@@ -112,6 +114,7 @@ export function RegisterPanel(p: RegisterPanelProps): JSX.Element {
           <span className="s-fig"><b>{p.summary.held}</b> held for review</span>
           <span className="grow" />
           <button type="button" className="btn primary" onClick={p.onExport}><Icon name="file-down" />Export CSV</button>
+          <button type="button" className="btn" onClick={p.onPrint} disabled={p.printReason !== null} title={p.printReason ?? undefined}><Icon name="printer" />Print</button>
           <button type="button" className="btn" onClick={p.onReview}><Icon name="mail" />Email review</button>
         </div>
       ) : null}

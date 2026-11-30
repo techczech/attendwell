@@ -44,6 +44,7 @@ let mainWindow: BrowserWindow | null = null;
 let host: SettingsHost | null = null;
 let view: { view: ViewName; selectedWorkshop: boolean } = { view: 'library', selectedWorkshop: false };
 let selection: SessionSelection = NO_SELECTION;
+let shownRegister: { workshopId: string; shownRows: number } | null = null;
 let shuttingDown = false;
 /** The runtime has finished shutting down (session ended, register and tunnel stopped): only then may the app exit. */
 let shutdownDone = false;
@@ -221,11 +222,13 @@ async function start(): Promise<void> {
 
   // ---- commands ---------------------------------------------------------------------------------------------------------------
   function menuCtx(): CommandCtx {
+    const session = sess.view();
+    const shownRows = shownRegister?.workshopId === session.workshopId ? shownRegister.shownRows : 0;
     const s = state.get();
     return {
       view: view.view, workshopCount: lastCount, selectedWorkshop: view.selectedWorkshop, liveSession: busy(),
       exampleOffered: s.exampleId !== null && !s.exampleRemoved, whatsNewAvailable: updates.checker.snapshot().whatsNew !== null,
-      session: view.view === 'session' ? sessionCtxOf(sess.view(), selection) : null,
+      session: view.view === 'session' ? sessionCtxOf(session, selection, shownRows) : null,
     };
   }
   let lastCount = 0;
@@ -269,10 +272,13 @@ async function start(): Promise<void> {
   handle(CH.state, () => ctl.snapshot());
   handle(CH.runCommand, (_e, id, arg) => { const c = str(id, 80); if (!registry.byId(c)) throw new Error('Unknown command'); return runMain(c, arg === undefined ? undefined : str(arg, 120)); });
   handle(CH.view, (_e, v) => {
-    const o = v as { view?: unknown; selectedWorkshop?: unknown; selection?: unknown };
+    const o = v as { view?: unknown; selectedWorkshop?: unknown; selection?: unknown; register?: { workshopId?: unknown; shownRows?: unknown } };
     const name = str(o?.view, 20) as ViewName;
     if (!['first-run', 'library', 'get-started', 'session'].includes(name)) throw new Error('Bad argument');
     view = { view: name, selectedWorkshop: o.selectedWorkshop === true };
+    const shownRows = o.register?.shownRows;
+    shownRegister = name === 'session' && typeof shownRows === 'number' && Number.isSafeInteger(shownRows) && shownRows >= 0
+      ? { workshopId: str(o.register?.workshopId, 120), shownRows } : null;
     const sel = o.selection as { person?: { held?: unknown; present?: unknown; canCheckIn?: unknown } | null; device?: { revoked?: unknown } | null } | undefined;
     selection = {
       person: sel?.person ? { held: sel.person.held === true, present: sel.person.present === true, canCheckIn: sel.person.canCheckIn === true } : null,
