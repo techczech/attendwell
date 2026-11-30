@@ -8,7 +8,7 @@ import { changeCounts, historyOf, searchSettings, valueOf, type SettingValue } f
 import { openSettings, windowsTolerantFolderSync } from '../main/settings.ts';
 import { registry } from '../shared/commands.ts';
 import { DEFAULT_REGISTERS_FOLDER, ROW_HINTS, SETTING_KEYS, schema } from '../shared/settings-schema.ts';
-import { spawnSync } from 'node:child_process';
+import { runFixtureNode } from '../../tests/desktop-fixture-tools.ts';
 import { pathToFileURL } from 'node:url';
 import { settingsWriteTest } from './fakes.ts';
 
@@ -131,7 +131,7 @@ const b=m.openSettings({dir,appVersion:'1.0.0',watch:false});await b.ready;
 const read=[b.get(k.openLast),b.get(k.textSize),b.get(k.registersFolder),b.state().changes.length];
 const reset=await b.set(k.textSize,'normal');
 console.log(JSON.stringify({set,read,reset}));`;
-  const r = spawnSync('node', ['--no-warnings', '--input-type=module', '-e', script], { encoding: 'utf8', timeout: 30000 });
+  const r = runFixtureNode('settings readback', ['--no-warnings', '--input-type=module', '-e', script], 30000);
   expect(r.stderr).toBe('');
   expect(JSON.parse(r.stdout)).toEqual({ set: [{ ok: true }, { ok: true }, { ok: true }], read: [true, 'large', '~/Elsewhere', 3], reset: { ok: true } });
 }, 40000);

@@ -6,7 +6,8 @@ import {join,resolve} from 'node:path';
 import {AttendanceStore} from '../server/store-attendance';
 import {createHandler} from '../server/http-attendance';
 import {fixture} from './fixtures-attendance';
-import {serviceTestEnv,participantTransport,removeTempDir} from './service-spawn';
+import {fixtureRegisterCommand} from './desktop-fixture-tools.ts';
+import {serviceTestEnv,participantFixtureDir,participantTransport,removeTempDir,waitForFixtureService} from './service-spawn';
 // The desktop app's organiser listener: a per-start key (32 bytes, base64url) that every request must carry as a bearer, so
 // another process or account on the same computer cannot use the loopback organiser listener. Fictional data only.
 const origin='http://127.0.0.1:4318';
@@ -51,14 +52,13 @@ test('the participant listener is unaffected, and the key is only for a loopback
 });
 
 // The real entry point (bun run start) with the key on its standard input, as the desktop runtime starts it.
-const entry=resolve(import.meta.dir,'../server/start-attendance.ts');
 const workshopPath=resolve(import.meta.dir,'../examples/workshop.example.json');
 function freePorts(n:number){const servers=Array.from({length:n},()=>Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response(null)}));const ports=servers.map(s=>s.port!);for(const s of servers)s.stop(true);return ports}
 // stdin: the text written to the service's standard input (then closed); 'open': a pipe that is never written or closed;
 // {chunks}: each chunk written separately, 300 ms apart (so each arrives on its own), then closed unless `keepOpen`.
 type Input=string|'open'|{chunks:string[];keepOpen?:boolean};
 function spawn(dir:string,env:Record<string,string>,stdin?:Input){
- const proc=Bun.spawn(['bun',entry],{env:serviceTestEnv({ATTENDANCE_CONFIG_PATH:join(dir,'service.json'),ATTENDANCE_DATABASE_PATH:join(dir,'db','attendance.sqlite'),ATTENDANCE_WORKSHOP_PATH:workshopPath,...env}),
+ const proc=Bun.spawn(fixtureRegisterCommand(),{env:serviceTestEnv({ATTENDANCE_CONFIG_PATH:join(dir,'service.json'),ATTENDANCE_DATABASE_PATH:join(dir,'db','attendance.sqlite'),ATTENDANCE_WORKSHOP_PATH:workshopPath,...env}),
   stdin:typeof stdin==='object'||stdin==='open'?'pipe':stdin===undefined?'ignore':new Blob([stdin]),stdout:'pipe',stderr:'pipe'});
  if(typeof stdin==='object')void (async()=>{
   const sink=proc.stdin as import('bun').FileSink;
@@ -69,7 +69,7 @@ function spawn(dir:string,env:Record<string,string>,stdin?:Input){
 const line=(o:unknown)=>JSON.stringify(o)+'\n';
 
 test('start: the service takes the key from its standard input, refuses the organiser API without it, never prints it; participants unaffected',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'attendance-bearer-'));const [port,participantPort]=freePorts(2);const local=`http://127.0.0.1:${port}`;
+ const dir=participantFixtureDir('aw-bearer-');const [port,participantPort]=freePorts(2);const local=`http://127.0.0.1:${port}`;
  writeFileSync(join(dir,'service.json'),JSON.stringify({origin:local,users:{}}));
  const k=key();
  // The participant listener as the desktop app runs it here: a private socket (macOS), or TCP with a pinned certificate
@@ -78,9 +78,7 @@ test('start: the service takes the key from its standard input, refuses the orga
  const proc=spawn(dir,{ATTENDANCE_SECRETS:'stdin',ATTENDANCE_PARTICIPANT_ORIGIN:'https://origin.example.net',...participant.env},line({organiserToken:k,...participant.secrets}));
  let out='';
  try{
-  const reader=proc.stdout.getReader();
-  while(!out.includes('Names-only participant listener')){const {done,value}=await reader.read();if(done)throw new Error('Service exited: '+await new Response(proc.stderr).text());out+=new TextDecoder().decode(value);}
-  reader.releaseLock();
+  out=await waitForFixtureService(proc,'Names-only participant listener');
   expect((await fetch(`${local}/api/check-in-window`)).status).toBe(401);
   expect((await fetch(`${local}/api/roster`,{headers:{Authorization:`Bearer ${key()}`}})).status).toBe(401);
   expect((await fetch(`${local}/api/check-in-window`,{headers:{Authorization:`Bearer ${k}`}})).status).toBe(200);

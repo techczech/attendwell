@@ -12,12 +12,13 @@ import {createWorkshopsLibrary} from '../runtime/workshops-library.ts';
 import {nodeProcessHost,freeLoopbackPort,loopbackStatus,type ProcessHost,type SpawnRequest} from '../runtime/process-control.ts';
 import {createParticipantTls,pinnedStatus,type ParticipantTls} from '../runtime/participant-tls.ts';
 
-const entry=path.resolve(import.meta.dir,'../../server/start-attendance.ts');
+import {fixtureRegister} from '../../tests/desktop-fixture-tools.ts';
 const ORIGIN='https://gentle-example-river-test.trycloudflare.com';
 const dirs:string[]=[];
 afterEach(()=>{for(const d of dirs.splice(0))rmSync(d,{recursive:true,force:true});});
 
 test.skipIf(process.platform==='win32')('real register: secrets on standard input only; bearer and pin work; ps eww shows none of them',async()=>{
+ const entry=fixtureRegister();
  const dataRoot=mkdtempSync(path.join(tmpdir(),'aw-secrets-'));dirs.push(dataRoot);
  // The stand-in sidecar replaces itself with Bun running the service, so the supervisor's child PID is the service.
  const sidecar=path.join(dataRoot,'attendwell-service');

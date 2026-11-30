@@ -4,13 +4,14 @@ import {randomBytes} from 'node:crypto';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
-import {mkdtempSync,rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {rmSync} from 'node:fs';
 import path from 'node:path';
 import {createParticipantGateway,gatewayAllows,GATEWAY_BODY_LIMIT,PROBE_ANSWER,type ParticipantGateway,type Upstream} from '../runtime/participant-gateway.ts';
 import {freeLoopbackPort} from '../runtime/process-control.ts';
 import {spawn} from 'node:child_process';
 import {createParticipantTls,participantTlsPem,type ParticipantTls} from '../runtime/participant-tls.ts';
+import {bindFixture,socketFixtureDir} from '../../tests/socket-fixture.ts';
+import {fixtureChildFailure,fixtureGatewayHost,fixtureNode} from '../../tests/desktop-fixture-tools.ts';
 
 // A stand-in for the register's participant listener: echoes what reached it. Bound on 127.0.0.1, port 0, serving
 // HTTPS with a certificate made for it (as each register spawn gets on Windows), or on a Unix socket (macOS).
@@ -22,7 +23,7 @@ async function upstream(socketPath?:string,creds:ParticipantTls=createParticipan
  const seen:Seen[]=[];
  const handler:http.RequestListener=(req,res)=>{let bytes=0;req.on('data',c=>bytes+=c.length);req.on('end',()=>{seen.push({method:req.method!,url:req.url!,headers:req.headers,bytes});res.writeHead(200,{'Content-Type':'application/json','Connection':'keep-alive','Keep-Alive':'timeout=5','X-Upstream':'yes'});res.end(JSON.stringify({ok:true}));});};
  const srv=socketPath?http.createServer(handler):https.createServer(participantTlsPem(creds),handler);
- await new Promise<void>(r=>socketPath?srv.listen(socketPath,()=>r()):srv.listen({port,host:'127.0.0.1'},()=>r()));
+ await bindFixture(srv,socketPath?{path:socketPath}:{port,host:'127.0.0.1'});
  cleanups.push(()=>new Promise(r=>{srv.closeAllConnections();srv.close(()=>r());}));
  const at=socketPath?0:(srv.address() as net.AddressInfo).port;
  return {port:at,seen,srv,target:{port:at,fingerprint:creds.fingerprint}};
@@ -50,6 +51,15 @@ function raw(port:number,text:string):Promise<{status:number;head:string;body:st
  });
 }
 const get=(port:number,p:string,extra='')=>raw(port,`GET ${p} HTTP/1.1\r\nHost: gentle-example-river-test.trycloudflare.com\r\n${extra}Connection: close\r\n\r\n`);
+
+test('fixture bind reports the listener error when its loopback port is already bound',async()=>{
+ const server=net.createServer();
+ await bindFixture(server,{port:0,host:'127.0.0.1'});
+ try{
+  const port=(server.address() as net.AddressInfo).port;
+  await expect(bindFixture(net.createServer(),{port,host:'127.0.0.1'})).rejects.toMatchObject({code:'EADDRINUSE'});
+ }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
+});
 
 test('allow-list: participant and device paths only, after normalisation',()=>{
  for(const p of ['/','/check-in','/sw.js','/assets/index-abc123.js','/api/participant-names','/api/participant-check-in','/pair','/device/v1/hello','/device/v1/roster'])expect([p,gatewayAllows(p)]).toEqual([p,true]);
@@ -134,14 +144,14 @@ test('close frees the port and drops open connections; start binds again',async(
  expect(await host.command('close',/^CLOSED (.*)$/m)).toBe('null null');
  await closed;
  // The port is free: something else can bind it now.
- const probe=net.createServer();await new Promise<void>((r,j)=>{probe.once('error',j);probe.listen({port:host.port,host:'127.0.0.1'},()=>r());});
+ const probe=net.createServer();await bindFixture(probe,{port:host.port,host:'127.0.0.1'});
  await new Promise<void>(r=>probe.close(()=>r()));
  expect(Number(await host.command('start',/^PORT (\d+)$/gm,2))).toBeGreaterThan(0);
  expect(host.escapes()).toEqual([]);
 });
 
 test('macOS upstream: a Unix socket in a private folder; once its listener is gone, 503 and nothing else is reached',async()=>{
- const dir=mkdtempSync(path.join(tmpdir(),'aw-gw-'));cleanups.push(async()=>rmSync(dir,{recursive:true,force:true}));
+ const dir=socketFixtureDir('aw-gw-','p-test.sock');cleanups.push(async()=>rmSync(dir,{recursive:true,force:true}));
  const socketPath=path.join(dir,'p-test.sock');
  const {g,port}=await gateway();const up=await upstream(socketPath);
  g.setUpstream({socketPath});
@@ -162,7 +172,7 @@ async function impostorTls(port=0){
  const got:Buffer[]=[];let handshakes=0;
  const srv=tls.createServer(participantTlsPem(createParticipantTls()),sock=>{handshakes++;sock.on('data',d=>got.push(Buffer.from(d)));sock.on('error',()=>{});});
  srv.on('tlsClientError',()=>{});
- await new Promise<void>(r=>srv.listen({port,host:'127.0.0.1'},()=>r()));
+ await bindFixture(srv,{port,host:'127.0.0.1'});
  cleanups.push(()=>new Promise(r=>srv.close(()=>r())));
  return {port:(srv.address() as net.AddressInfo).port,got,handshakes:()=>handshakes};
 }
@@ -170,7 +180,7 @@ async function impostorTcp(port=0){
  const got:Buffer[]=[];
  const socks=new Set<net.Socket>();
  const srv=net.createServer(sock=>{socks.add(sock);sock.on('data',d=>got.push(Buffer.from(d)));sock.on('error',()=>{});sock.on('close',()=>socks.delete(sock));});
- await new Promise<void>(r=>srv.listen({port,host:'127.0.0.1'},()=>r()));
+ await bindFixture(srv,{port,host:'127.0.0.1'});
  cleanups.push(()=>new Promise(r=>{for(const s of socks)s.destroy();srv.close(()=>r());}));
  return {port:(srv.address() as net.AddressInfo).port,got:()=>Buffer.concat(got),open:()=>socks.size};
 }
@@ -208,7 +218,7 @@ test('Windows path: the organiser listener (plain HTTP, loopback) cannot be reac
  const {g,port}=await gateway();
  const seen:string[]=[];
  const organiser=http.createServer((req,res)=>{seen.push(req.url!);res.end('organiser');});
- await new Promise<void>(r=>organiser.listen({port:0,host:'127.0.0.1'},()=>r()));
+ await bindFixture(organiser,{port:0,host:'127.0.0.1'});
  cleanups.push(()=>new Promise(r=>{organiser.closeAllConnections();organiser.close(()=>r());}));
  g.setUpstream({port:(organiser.address() as net.AddressInfo).port,fingerprint:createParticipantTls().fingerprint});
  expect((await get(port,'/api/participant-names')).status).toBe(503);
@@ -243,7 +253,7 @@ test('Windows path: forwarding switched off during the handshake sends nothing',
   client.pause();connected();
   void released.then(()=>{const to=net.connect({port:up.port,host:'127.0.0.1'});client.pipe(to).pipe(client);client.resume();to.on('error',()=>client.destroy());client.on('error',()=>to.destroy());});
  });
- await new Promise<void>(r=>relay.listen({port:0,host:'127.0.0.1'},()=>r()));
+ await bindFixture(relay,{port:0,host:'127.0.0.1'});
  cleanups.push(()=>new Promise(r=>relay.close(()=>r())));
  g.setUpstream({port:(relay.address() as net.AddressInfo).port,fingerprint:up.target.fingerprint});
  const pending=get(port,'/check-in');
@@ -264,7 +274,7 @@ async function rawRegister(reply:string,then:'end'|'drop'='end'){
   if(then==='end')sock.end(reply);else{sock.write(reply);setTimeout(()=>sock.destroy(),50);}
  });});
  srv.on('tlsClientError',()=>{});
- await new Promise<void>(r=>srv.listen({port:0,host:'127.0.0.1'},()=>r()));
+ await bindFixture(srv,{port:0,host:'127.0.0.1'});
  cleanups.push(()=>new Promise(r=>srv.close(()=>r())));
  return {port:(srv.address() as net.AddressInfo).port,fingerprint:creds.fingerprint};
 }
@@ -341,14 +351,14 @@ async function slowRegister(kind:'unix'|'tls',mode:'stream'|'hold'|'complete'){
  };
  let socketPath:string|undefined;
  if(kind==='unix'){
-  const dir=mkdtempSync(path.join(tmpdir(),'aw-gw-'));cleanups.push(async()=>rmSync(dir,{recursive:true,force:true}));
+  const dir=socketFixtureDir('aw-gw-','p-slow.sock');cleanups.push(async()=>rmSync(dir,{recursive:true,force:true}));
   socketPath=path.join(dir,'p-slow.sock');
  }
  const socks=new Set<net.Socket>();
  const track=(sock:net.Socket)=>{socks.add(sock);sock.on('close',()=>socks.delete(sock));onSocket(sock);};
  const srv=socketPath?net.createServer(track):tls.createServer(participantTlsPem(creds),track);
  srv.on('tlsClientError',()=>{});
- await new Promise<void>(r=>socketPath?srv.listen(socketPath,()=>r()):srv.listen({port:0,host:'127.0.0.1'},()=>r()));
+ await bindFixture(srv,socketPath?{path:socketPath}:{port:0,host:'127.0.0.1'});
  cleanups.push(()=>new Promise(r=>{for(const s of socks)s.destroy();srv.close(()=>r());}));
  const target=socketPath?{socketPath}:{port:(srv.address() as net.AddressInfo).port,fingerprint:creds.fingerprint};
  return {target,closed:()=>closed,requests:()=>requests};
@@ -356,21 +366,35 @@ async function slowRegister(kind:'unix'|'tls',mode:'stream'|'hold'|'complete'){
 // The gateway under Node, with the production inactivity timeout (so a prompt close cannot be the timeout). Bun 1.3's
 // node:http server gives no sign of a client disconnecting, so these tests run the gateway where it really runs.
 async function nodeGateway(target:Upstream|null):Promise<{port:number;escapes:()=>string[];command:(cmd:string,reply:RegExp,nth?:number)=>Promise<string>}>{
- const child=spawn('node',[path.join(import.meta.dirname,'gateway-node-host.ts'),JSON.stringify(target)],{stdio:['pipe','pipe','ignore']});
- let out='';child.stdout.on('data',d=>out+=d);
- const exited=new Promise<void>(r=>child.once('exit',()=>r()));
- // Unshifted: the host is stopped before any other cleanup runs, so a stuck fixture cannot strand it.
+ const executable=fixtureNode();
+ const child=spawn(executable,[fixtureGatewayHost(),JSON.stringify(target)],{stdio:['pipe','pipe','pipe'],windowsHide:true});
+ let out='',stderr='',spawnError:Error|undefined;
+ child.stdout.setEncoding('utf8').on('data',d=>out+=d);
+ child.stderr.setEncoding('utf8').on('data',d=>stderr+=d);
+ child.once('error',error=>{spawnError=error;});
+ // Completion reports stderr after the pipes are drained, including the failure to start an existing executable.
+ const exited=new Promise<Error>(resolve=>child.once('close',(status,signal)=>{
+  resolve(fixtureChildFailure(`gateway host (${executable})`,{status,signal,stderr,error:spawnError}));
+ }));
+ child.stdin.on('error',()=>{}); // A closed pipe is reported with the child's status and stderr.
  cleanups.unshift(async()=>{child.stdin.end();const t=setTimeout(()=>child.kill(),2000);await exited;clearTimeout(t);});
- const port=await new Promise<number>((resolve,reject)=>{
-  const check=()=>{const m=/^PORT (\d+)$/m.exec(out);if(m){child.stdout.off('data',check);resolve(Number(m[1]));}};
-  child.stdout.on('data',check);child.once('exit',c=>reject(new Error(`gateway host exited (${c}): ${out}`)));
+ const receive=(reply:RegExp,nth:number,send?:string)=>new Promise<string>((resolve,reject)=>{
+  const deadline=send===undefined?undefined:setTimeout(()=>finish(new Error(`no reply to ${send}: ${out}\nstderr: ${stderr}`)),4000);
+  const finish=(error:Error|null,value?:string)=>{
+   clearTimeout(deadline);child.stdout.off('data',check);
+   if(error)reject(error);else resolve(value!);
+  };
+  const check=()=>{
+   const all=[...out.matchAll(new RegExp(reply.source,'gm'))];
+   if(all.length>=nth)finish(null,all[nth-1][1]);
+  };
+  child.stdout.on('data',check);
+  void exited.then(error=>finish(error));
+  if(send!==undefined)child.stdin.write(send+'\n');
+  check();
  });
- // Sends one command line and resolves with the first group of the `nth` match of `reply` in the host's output.
- const command=(cmd:string,reply:RegExp,nth=1)=>new Promise<string>((resolve,reject)=>{
-  const t=setTimeout(()=>reject(new Error(`no reply to ${cmd}: ${out}`)),4000);
-  const check=()=>{const all=[...out.matchAll(new RegExp(reply.source,'gm'))];if(all.length>=nth){clearTimeout(t);child.stdout.off('data',check);resolve(all[nth-1][1]);}};
-  child.stdout.on('data',check);child.stdin.write(cmd+'\n');check();
- });
+ const port=Number(await receive(/^PORT (\d+)$/m,1));
+ const command=(cmd:string,reply:RegExp,nth=1)=>receive(reply,nth,cmd);
  return {port,escapes:()=>out.split('\n').filter(l=>l.startsWith('ESCAPE')),command};
 }
 // Sends a GET and resolves with the socket once `bytes` bytes of the response have arrived (0: once connected and sent).
@@ -476,7 +500,7 @@ test('Windows path: client abort while the handshake is held back; the register 
     t.on('data',d=>{if(!client.destroyed)client.write(d);});t.on('end',()=>client.end());client.on('end',()=>t.end());
    });
   });
-  await new Promise<void>(r=>relay.listen({port:0,host:'127.0.0.1'},()=>r()));
+  await bindFixture(relay,{port:0,host:'127.0.0.1'});
   // Destroy every accepted socket first: close() only resolves once they are all gone.
   cleanups.push(()=>new Promise(r=>{for(const s of relaySockets)s.destroy();relay.close(()=>r());}));
   const {port,escapes}=await nodeGateway({port:(relay.address() as net.AddressInfo).port,fingerprint:up.target.fingerprint});
@@ -518,7 +542,7 @@ test('probe path: answered by the gateway itself, only for a registered single-u
 });
 
 test('probe path never reaches the upstream, and a registered token does not open other paths',async()=>{
- const sock=path.join(mkdtempSync(path.join(tmpdir(),'aw-gw-')),'p.sock');cleanups.push(async()=>{rmSync(path.dirname(sock),{recursive:true,force:true});});
+ const sock=path.join(socketFixtureDir('aw-gw-','p.sock'),'p.sock');cleanups.push(async()=>{rmSync(path.dirname(sock),{recursive:true,force:true});});
  const up=await upstream(sock);const {g,port}=await gateway();g.setUpstream({socketPath:sock});
  const token=randomBytes(16).toString('hex');g.expectProbe(token);
  expect((await raw(port,`GET /_aw/probe/${token} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`)).status).toBe(200);
