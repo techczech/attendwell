@@ -297,7 +297,7 @@ export function App(): JSX.Element | null {
   const liveCounts = sv?.roster && sv.workshopId === snap.runtime.workshopId ? register.counts : null;
   return (
     <div className="app">
-      {printWorkshop ? <RegisterPrint workshop={printWorkshop} rows={register.rows} /> : null}
+      {printWorkshop ? <RegisterPrint workshop={printWorkshop} view={register} ui={ui} /> : null}
       {view === 'first-run' ? (
         <FirstRun registersFolder={snap.registersFolder} home={snap.home} today={snap.today} platform={snap.platform}
           onDone={(id) => { setSessionId(id); setView('session'); }} />

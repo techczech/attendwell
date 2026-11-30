@@ -48,7 +48,9 @@ const longPeople = Array.from({ length: 96 }, (_, i) => {
   return person(`paper-${number}`, `Invented Paper Person ${number}`, { present: true, updatedAt: '2024-02-15T10:12:00Z' });
 });
 const excluded = person('excluded', 'Excluded Paper Person');
-if (printPdfs) seed(longWorkshop, [...longPeople, excluded]);
+const waiting = person('waiting', 'Waiting Paper Person', { booking: 'waiting' });
+const fullRoster = [...longPeople, excluded, waiting];
+if (printPdfs) seed(longWorkshop, fullRoster);
 
 const pdfOptions = { printBackground: false, margins: { top: 0.4, bottom: 0.4, left: 0.4, right: 0.4 } };
 
@@ -66,7 +68,7 @@ async function printWebRegister(path) {
       if (url.pathname === '/api/roster') {
         return route.fulfill({ json: {
           sessionId: longWorkshop.id, title: longWorkshop.title, date: longWorkshop.date, time: '10:00–11:00',
-          participants: [...longPeople, excluded], conflicts: [], source: null, role: 'owner',
+          participants: fullRoster, conflicts: [], source: null, role: 'owner',
           publicOrigin: 'https://fictional-participant.invalid', participantBasePath: '/check-in',
         } });
       }
@@ -259,6 +261,10 @@ try {
   if (printPdfs) {
     await chooseWorkshop(longWorkshop.title);
     await screen.getByText(longPeople[0].name, { exact: true }).waitFor();
+    const closedPrint = screen.locator('.reg-banner.summary').getByRole('button', { name: 'Print', exact: true });
+    await closedPrint.click();
+    await waitForCalls(6);
+    assert.match((await calls()).at(-1), /Fictional Pagination Lab.*Invented Paper Person 096/s);
     await app.evaluate((_electron, id) => {
       globalThis.__attendwellFake.register(id).devicesList.push({
         id: 'fictional-device', label: 'Fictional Device Sentinel', status: 'active',
@@ -270,12 +276,16 @@ try {
     await page.getByRole('button', { name: 'Reopen check-in' }).click();
     await page.getByLabel('Check-in: Online').waitFor();
     await page.getByText('Fictional Device Sentinel', { exact: true }).waitFor();
-    await screen.getByRole('button', { name: 'Here', exact: true }).click();
-    await search.fill('Paper');
     await screen.getByRole('button', { name: 'Newest arrivals first' }).click();
     await screen.getByRole('menuitemradio', { name: 'Name A–Z' }).click();
     await screen.getByText(longPeople[0].name, { exact: true }).click();
-    await assertRows(longPeople.map((p) => [p.name, 'Here']));
+    const hereRows = longPeople.map((p) => [p.name, 'Here']);
+    await assertRows([[excluded.name, 'Not yet'], ...hereRows, [waiting.name, 'Waiting list']]);
+    const headline = await screen.locator('.reg-count b').textContent();
+    assert.equal(headline, '96 of 98 here');
+    const allSummary = `98 people · ${headline}`;
+    const hereSummary = `96 of 98 shown · Here · Whole register: ${headline}`;
+    assert.equal(await print.locator('.print-summary').textContent(), allSummary);
 
     const registerFile = join(registers, longWorkshop.id, 'register.json');
     const state = async () => ({
@@ -292,39 +302,77 @@ try {
     const before = await state();
     assert.equal(before.selected, longPeople[0].id);
     await printButton.click();
-    await waitForCalls(6);
+    await waitForCalls(7);
     assert.deepEqual(await state(), before, 'Returning without printing leaves the live register and selection untouched');
 
-    const desktopPdf = join(run, 'desktop-register.pdf');
-    const webPdf = join(run, 'web-register.pdf');
-    const pdf = await app.evaluate(async ({ BrowserWindow }, options) => {
-      const window = BrowserWindow.getAllWindows()[0];
-      if (window.isVisible()) throw new Error('Print fixture requires a hidden Electron window');
-      return (await window.webContents.printToPDF(options)).toString('base64');
-    }, pdfOptions);
-    writeFileSync(desktopPdf, Buffer.from(pdf, 'base64'));
+    const saveDesktopPdf = async (name) => {
+      const path = join(run, name);
+      const pdf = await app.evaluate(async ({ BrowserWindow }, options) => {
+        const window = BrowserWindow.getAllWindows()[0];
+        if (window.isVisible()) throw new Error('Print fixture requires a hidden Electron window');
+        return (await window.webContents.printToPDF(options)).toString('base64');
+      }, pdfOptions);
+      writeFileSync(path, Buffer.from(pdf, 'base64'));
+      return path;
+    };
+    const allPdf = await saveDesktopPdf('desktop-register-all.pdf');
     assert.deepEqual(await state(), before, 'Rendering to PDF leaves the live register and selection untouched');
-    await printWebRegister(webPdf);
 
-    const desktopText = pdfText(desktopPdf);
+    await screen.getByRole('button', { name: 'Here', exact: true }).click();
+    await assertRows(hereRows);
+    assert.equal(await print.locator('.print-summary').textContent(), hereSummary);
+    const filtered = await state();
+    const herePdf = await saveDesktopPdf('desktop-register-here.pdf');
+    assert.deepEqual(await state(), filtered, 'Rendering the Here filter leaves the filter and register untouched');
+
+    await search.fill('  Paper  ');
+    await assertRows(hereRows);
+    assert.equal(await print.locator('.print-summary').textContent(), `96 of 98 shown · Here · search “Paper” · Whole register: ${headline}`);
+
+    await page.emulateMedia({ media: 'print' });
+    const printStyles = await print.locator('tbody tr').first().evaluate((row) => ({
+      nameSize: getComputedStyle(row.querySelector('strong')).fontSize,
+      statusSize: getComputedStyle(row.cells[1]).fontSize,
+      statusColor: getComputedStyle(row.cells[1]).color,
+    }));
+    assert.equal(printStyles.statusSize, printStyles.nameSize);
+    assert.equal(printStyles.statusColor, 'rgb(0, 0, 0)');
+    await page.emulateMedia({ media: null });
+
+    const webPdf = join(run, 'web-register.pdf');
+    await printWebRegister(webPdf);
+    const allText = pdfText(allPdf);
+    const hereText = pdfText(herePdf);
     const webText = pdfText(webPdf);
     const printedNames = (text) => text.match(/Invented Paper Person \d{3}/g);
-    assert.deepEqual(printedNames(desktopText), longPeople.map((p) => p.name));
-    assert.deepEqual(printedNames(desktopText), printedNames(webText));
-    // Both print the same names in order with the web print's check-in marker; the status wording follows each register.
-    assert.equal(desktopText.match(/— checked in/g)?.length, longPeople.length);
-    assert.equal(webText.match(/— checked in/g)?.length, longPeople.length);
-    assert.doesNotMatch(webText, /@example\.invalid|Excluded Paper Person/);
-    assert.doesNotMatch(desktopText, /@example\.invalid|Excluded Paper Person|Different Workshop|Fictional Device Sentinel|trycloudflare|Pair an iPad|End check-in|Export CSV|Search people/);
-    const printedPages = desktopText.split('\f').filter((p) => p.trim());
-    assert.ok(printedPages.length > 1);
-    for (const text of printedPages) {
-      assert.match(text, /Fictional Pagination Lab/);
-      assert.match(text, /96 records shown/);
-      assert.match(text, /Invented Paper Person \d{3}/);
+    const expectedNames = longPeople.map((p) => p.name);
+    assert.deepEqual(printedNames(allText), expectedNames);
+    assert.deepEqual(printedNames(hereText), expectedNames);
+    assert.deepEqual(printedNames(hereText), printedNames(webText));
+    for (const text of [allText, hereText, webText]) {
+      assert.equal(text.match(/— checked in/g)?.length, longPeople.length);
+      assert.doesNotMatch(text, /@example\.invalid/);
     }
-    console.log(`PASS ${printedPages.length} desktop pages with repeated headings and all 96 filtered names in the same order as the web print`);
-    console.log(`Desktop PDF: ${desktopPdf}\nWeb PDF: ${webPdf}`);
+    assert.match(allText, /Excluded Paper Person +Not yet/);
+    assert.match(allText, /Waiting Paper Person +Waiting list/);
+    for (const text of [hereText, webText]) assert.doesNotMatch(text, /Excluded Paper Person|Waiting Paper Person/);
+
+    for (const [text, summary] of [[allText, allSummary], [hereText, hereSummary]]) {
+      assert.doesNotMatch(text, /Registration is separate from attendance|Different Workshop|Fictional Device Sentinel|trycloudflare|Pair an iPad|End check-in|Export CSV|Search people/);
+      const pages = text.split('\f').filter((p) => p.trim());
+      assert.equal(pages.length, 7);
+      const rowCounts = pages.map((p) => printedNames(p)?.length ?? 0);
+      pages.forEach((text, i) => {
+        const lines = text.trim().split('\n').map((line) => line.trim());
+        assert.ok(lines.includes(longWorkshop.title));
+        assert.ok(lines.includes(summary), `Page ${i + 1} contains the count line`);
+        assert.equal(lines.at(-1), `Page ${i + 1} of ${pages.length}`);
+        assert.ok(rowCounts[i] > 0);
+      });
+      assert.ok(Math.max(...rowCounts) > 14, 'The print layout fits more names on a full page');
+      console.log(`PASS seven desktop pages · rows from the 96-name set per page: ${rowCounts.join(', ')} · ${summary}`);
+    }
+    console.log(`All desktop PDF: ${allPdf}\nHere desktop PDF: ${herePdf}\nWeb comparison PDF: ${webPdf}`);
   }
   assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => w.isVisible())), false);
   console.log(run);

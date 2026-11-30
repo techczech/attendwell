@@ -15,7 +15,17 @@ import { Keys } from './Keys.tsx';
 export interface RegisterUi { filter: RegisterFilter; sort: RegisterSort; query: string; selectedId: string | null }
 
 /** The web register's two print columns, using the desktop register's already filtered and ordered rows. */
-export function RegisterPrint({ workshop, rows }: { workshop: WorkshopSummary; rows: readonly RegisterRow[] }): JSX.Element {
+export function RegisterPrint({ workshop, view, ui }: {
+  workshop: WorkshopSummary; view: RegisterView; ui: Pick<RegisterUi, 'filter' | 'query'>;
+}): JSX.Element {
+  const { rows, counts: { total }, headline } = view;
+  const query = ui.query.trim();
+  const summary = ui.filter === 'all' && !query
+    ? `${total} ${total === 1 ? 'person' : 'people'} · ${headline}`
+    : [
+      `${rows.length} of ${total} shown`, FILTER_LABELS[ui.filter],
+      ...(query ? [`search “${query}”`] : []), `Whole register: ${headline}`,
+    ].join(' · ');
   const when = [formatWorkshopDate(workshop.date), timeRange(workshop.startTime, workshop.endTime)].filter(Boolean).join(' · ');
   return (
     <section className="register-print">
@@ -28,17 +38,14 @@ export function RegisterPrint({ workshop, rows }: { workshop: WorkshopSummary; r
               <h1>{workshop.title}</h1>
               <p>Session {workshop.id}</p>
             </header>
-            <div className="print-summary">
-              <span>{rows.length} {rows.length === 1 ? 'record' : 'records'} shown</span>
-              <span>Registration is separate from attendance.</span>
-            </div>
+            <p className="print-summary">{summary}</p>
           </td></tr>
         </thead>
         <tbody>
           {rows.map((row) => (
             <tr key={row.id}>
               <td><strong>{row.name}</strong>{row.present ? ' — checked in' : ''}</td>
-              <td><span className="print-status">{STATUS_LABELS[row.status]}</span></td>
+              <td>{STATUS_LABELS[row.status]}</td>
             </tr>
           ))}
         </tbody>

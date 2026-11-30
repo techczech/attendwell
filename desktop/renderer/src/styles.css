@@ -18,6 +18,10 @@ kbd { font: 11px ui-monospace, Menlo, Consolas, monospace; background: #eef1f4; 
 .register-print { display: none; }
 
 @media print {
+  @page {
+    margin: 0.4in;
+    @bottom-center { content: "Page " counter(page) " of " counter(pages); font: 10pt system-ui, sans-serif; color: #000; }
+  }
   html, body, #root { height: auto; overflow: visible; }
   body { background: white; }
   .app { height: auto; display: block; }
@@ -30,13 +34,11 @@ kbd { font: 11px ui-monospace, Menlo, Consolas, monospace; background: #eef1f4; 
   .register-print h1 { margin: 6px 0 8px; font-size: 29px; line-height: 1.2; font-weight: 650; letter-spacing: -.7px; }
   .register-print .print-date { font-size: 13px; letter-spacing: .2px; color: #446779; }
   .register-print .print-summary {
-    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 15px; padding: 12px 20px;
-    border-block: 1px solid #bbb; font-size: 12px; color: #446779;
+    padding: 12px 20px; border-block: 1px solid #bbb; font-size: 12px; color: #446779; overflow-wrap: anywhere;
   }
-  .register-print .print-status-column { width: 125px; }
-  .register-print tbody td { padding: 17px 20px; border-bottom: 1px solid #e7edf0; overflow-wrap: anywhere; }
+  .register-print .print-status-column { width: 148px; }
+  .register-print tbody td { padding: 15px 20px; border-bottom: 1px solid #e7edf0; color: #000; overflow-wrap: anywhere; }
   .register-print tbody td + td { padding-left: 0; }
-  .register-print .print-status { font-size: 11px; color: #446779; }
 }
 
 .toolbar { height: 56px; flex: none; background: var(--bar); border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 10px; padding: 0 14px; }
