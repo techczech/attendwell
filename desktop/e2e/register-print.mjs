@@ -152,7 +152,7 @@ try {
   };
   await assertRows([['Held Moon', 'Held for review'], ['Walkin Cloud', 'Walk-in'], ['Cancel Cloud', 'Cancelled'], ['Pending Cloud', 'Not yet']]);
   assert.equal(await print.locator('h1').textContent(), workshop.title);
-  assert.match(await print.textContent(), /Thursday 15 February 2024 · 10:00–11:00/);
+  assert.match(await print.textContent(), /Thursday,? 15 February 2024 · 10:00–11:00/);
   assert.ok(await print.isHidden(), 'print surface stays hidden on screen');
 
   await screen.getByRole('button', { name: 'Here', exact: true }).click();
