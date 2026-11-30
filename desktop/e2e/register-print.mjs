@@ -131,17 +131,19 @@ try {
   assert.deepEqual(await calls(), [prior, prior, prior]);
 
   // Hold a switch before the main process changes its session. The visible old register is still behind the picker.
-  await app.evaluate(({ ipcMain }) => {
+  await app.evaluate(({ ipcMain }, targetId) => {
     const channel = 'attendwell:open-workshop';
     const handle = ipcMain._invokeHandlers.get(channel);
+    let started;
+    globalThis.printSwitchStarted = new Promise((resolve) => { started = resolve; });
     ipcMain.removeHandler(channel);
     ipcMain.handle(channel, async (...args) => {
-      await new Promise((release) => { globalThis.finishPrintSwitch = release; });
+      if (args[1] === targetId) await new Promise((release) => { globalThis.finishPrintSwitch = release; started(); });
       return handle(...args);
     });
-  });
+  }, secondWorkshop.id);
   await chooseWorkshop(secondWorkshop.title);
-  await page.getByRole('dialog', { name: 'Go to workshop' }).waitFor({ state: 'detached' });
+  await app.evaluate(() => globalThis.printSwitchStarted);
   assert.deepEqual(await nativePrint(true), { enabled: true, accelerator: 'Cmd+P' });
   // Wait for the renderer to receive any queued menu command before completing the switch.
   await page.evaluate(() => window.attendwell.sessionView());

@@ -196,7 +196,7 @@ export function App(): JSX.Element | null {
       // A menu event can arrive while opening another workshop is still in flight.
       if (!printWorkshop || pendingWorkshopOpens.current > 0) return;
       if (lastOpenedWorkshopId.current && lastOpenedWorkshopId.current !== printWorkshop.id) return;
-      setOverlay(null);
+      setOverlay((current) => current?.kind === 'palette' ? null : current);
       window.print();
       return;
     }
