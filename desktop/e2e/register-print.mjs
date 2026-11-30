@@ -167,6 +167,7 @@ try {
     assert.doesNotMatch(await print.textContent(), /@example\.invalid/);
   };
   await assertRows([['Held Moon', 'Held for review'], ['Walkin Cloud', 'Walk-in'], ['Cancel Cloud', 'Cancelled'], ['Pending Cloud', 'Not yet']]);
+  assert.equal(await print.locator('.print-summary').textContent(), '4 people · 1 of 3 attended');
   assert.equal(await print.locator('h1').textContent(), workshop.title);
   assert.match(await print.textContent(), /Thursday,? 15 February 2024 · 10:00–11:00/);
   assert.ok(await print.isHidden(), 'print surface stays hidden on screen');
@@ -186,6 +187,7 @@ try {
 
   const calls = () => page.evaluate(() => window.printCalls);
   const waitForCalls = (n) => page.waitForFunction((count) => window.printCalls.length === count, n);
+  assert.equal(await print.locator('.print-summary').textContent(), '3 of 4 shown · All · search “cloud” · Whole register: 1 of 3 attended');
   const prior = await print.textContent();
   const printCommand = await openPrintPalette();
   assert.equal(await printCommand.getAttribute('aria-disabled'), 'false');

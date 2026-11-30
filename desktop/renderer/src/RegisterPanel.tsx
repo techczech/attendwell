@@ -18,12 +18,12 @@ export interface RegisterUi { filter: RegisterFilter; sort: RegisterSort; query:
 export function RegisterPrint({ workshop, view, ui }: {
   workshop: WorkshopSummary; view: RegisterView; ui: Pick<RegisterUi, 'filter' | 'query'>;
 }): JSX.Element {
-  const { rows, counts: { total }, headline } = view;
+  const { rows, totalRows, headline } = view;
   const query = ui.query.trim();
   const summary = ui.filter === 'all' && !query
-    ? `${total} ${total === 1 ? 'person' : 'people'} · ${headline}`
+    ? `${totalRows} ${totalRows === 1 ? 'person' : 'people'} · ${headline}`
     : [
-      `${rows.length} of ${total} shown`, FILTER_LABELS[ui.filter],
+      `${rows.length} of ${totalRows} shown`, FILTER_LABELS[ui.filter],
       ...(query ? [`search “${query}”`] : []), `Whole register: ${headline}`,
     ].join(' · ');
   const when = [formatWorkshopDate(workshop.date), timeRange(workshop.startTime, workshop.endTime)].filter(Boolean).join(' · ');
