@@ -13,7 +13,7 @@ import type { UpdateSnapshot } from '@app-patterns/updates';
 import { registry, MENU_DECLS, type CommandCtx, type ViewName } from '../shared/commands.ts';
 import { buildAppMenu } from '../shared/menu.ts';
 import { APP_NAME, SETTING_KEYS, schema } from '../shared/settings-schema.ts';
-import { CH, MAIN_COMMANDS, parseSessionAction, type AppSnapshot, type ConnectionView, type UpdateAction } from '../shared/ipc.ts';
+import { CH, MAIN_COMMANDS, parseSessionAction, type AppSnapshot, type ConnectionView, type UpdateAction, type ParticipantShortcutAnswer } from '../shared/ipc.ts';
 import { reviewRecipients, registerCsv } from '../shared/register-model.ts';
 import { NO_SELECTION, sessionCtxOf, type SessionSelection } from '../shared/session-model.ts';
 import type { ConnectionTest } from '../shared/runtime-types.ts';
@@ -317,6 +317,8 @@ async function start(): Promise<void> {
     const a = parseSessionAction(raw);
     switch (a.kind) {
       case 'show': return sess.show(a.workshopId);
+      case 'participant-shortcut':
+        return { ok: true, value: { participantShortcut: sess.participantShortcutQr(a.workshopId) } } satisfies ParticipantShortcutAnswer;
       case 'leave': await sess.leave(); return { ok: true };
       case 'start': return sess.start();
       case 'retry': return sess.retry();

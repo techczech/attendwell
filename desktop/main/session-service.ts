@@ -5,6 +5,8 @@ import { reduce, IDLE, type PairingState } from '../shared/pairing-model.ts';
 import type { DeviceList } from '../shared/devices-model.ts';
 import type { CheckInWindow, Roster } from '../shared/register-model.ts';
 import type { Result } from '../shared/ipc.ts';
+import { participantShortcutUrl, type ParticipantShortcut } from '../shared/participant-shortcut.ts';
+import { drawQr } from '../shared/qr-code.ts';
 import type { RuntimeSnapshot, WorkshopSummary } from '../shared/runtime-types.ts';
 import { defaultWindowMinutes, extendMinutes, phaseOf, type SessionPhase, type SessionView } from '../shared/session-model.ts';
 import { OrganiserError, type OrganiserClient, type OrganiserFactory } from './organiser-client.ts';
@@ -102,6 +104,17 @@ export class SessionService {
       windowError: this.client !== null ? this.windowError : null,
       openMinutes: defaultWindowMinutes(w, this.now()),
     };
+  }
+
+  /** Read the browser destination against the live runtime to avoid reusing an earlier address. */
+  participantShortcutUrl(workshopId: string): string | null {
+    if (this.disposed || workshopId !== this.viewing || workshopId !== this.workshop?.id) return null;
+    return participantShortcutUrl(this.d.port.status.get(), workshopId);
+  }
+
+  participantShortcutQr(workshopId: string): ParticipantShortcut | null {
+    const url = this.participantShortcutUrl(workshopId);
+    return url === null ? null : { url, qr: drawQr(url) };
   }
 
   /** The label typed on the pairing sheet (applied when the iPad pairs). */
