@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { _electron as electron } from 'playwright-core';
+import { _electron as electron, chromium } from 'playwright-core';
 
 // Run against the built development app. All inputs and browser data belong to this fixture.
 const root = resolve(import.meta.dirname, '..');
 const scratch = process.argv[2];
 assert.ok(scratch, 'Pass a private scratch directory');
+const printPdfs = process.argv.includes('--pdf');
 const run = mkdtempSync(join(resolve(scratch), 'print-'));
 const home = join(run, 'home');
 const registers = join(run, 'registers');
@@ -37,6 +39,58 @@ seed(workshop, people, conflicts);
 const secondWorkshop = { ...workshop, id: 'fictional-second', title: 'Fictional Ink Lab' };
 const secondPerson = person('second', 'Different Workshop');
 seed(secondWorkshop, [secondPerson]);
+
+const longWorkshop = {
+  ...workshop, id: 'fictional-long', title: 'Fictional Pagination Lab', date: new Date().toLocaleDateString('sv-SE'),
+};
+const longPeople = Array.from({ length: 96 }, (_, i) => {
+  const number = String(i + 1).padStart(3, '0');
+  return person(`paper-${number}`, `Invented Paper Person ${number}`, { present: true, updatedAt: '2024-02-15T10:12:00Z' });
+});
+const excluded = person('excluded', 'Excluded Paper Person');
+if (printPdfs) seed(longWorkshop, [...longPeople, excluded]);
+
+const pdfOptions = { printBackground: false, margins: { top: 0.4, bottom: 0.4, left: 0.4, right: 0.4 } };
+
+// Serve the built web renderer and a fictional roster entirely from the headless browser's route handlers.
+async function printWebRegister(path) {
+  const webRoot = resolve(root, '../dist');
+  const origin = 'https://attendwell-print-fixture.invalid';
+  const context = await chromium.launchPersistentContext(join(run, 'web-profile'), {
+    headless: true, env: { PATH: process.env.PATH, HOME: home, CFFIXED_USER_HOME: home },
+  });
+  try {
+    await context.route('**/*', (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      if (url.pathname === '/api/roster') {
+        return route.fulfill({ json: {
+          sessionId: longWorkshop.id, title: longWorkshop.title, date: longWorkshop.date, time: '10:00–11:00',
+          participants: [...longPeople, excluded], conflicts: [], source: null, role: 'owner',
+          publicOrigin: 'https://fictional-participant.invalid', participantBasePath: '/check-in',
+        } });
+      }
+      if (url.pathname === '/') return route.fulfill({ path: join(webRoot, 'index.html') });
+      if (url.pathname.startsWith('/assets/')) return route.fulfill({ path: join(webRoot, url.pathname) });
+      return route.abort();
+    });
+    const page = await context.newPage();
+    await page.addInitScript(() => { window.print = () => { window.printedRegister = true; }; });
+    await page.goto(origin);
+    await page.getByRole('navigation', { name: 'Attendance filters' }).getByRole('button', { name: 'Checked in', exact: true }).click();
+    await page.getByRole('textbox', { name: 'Search name or email' }).fill('Paper');
+    await page.getByRole('button', { name: 'Print', exact: true }).click();
+    assert.ok(await page.evaluate(() => window.printedRegister));
+    await page.pdf({
+      path, format: 'Letter', printBackground: pdfOptions.printBackground,
+      margin: { top: '0.4in', bottom: '0.4in', left: '0.4in', right: '0.4in' },
+    });
+  } finally {
+    await context.close();
+  }
+}
+
+const pdfText = (path) => execFileSync('pdftotext', ['-layout', path, '-'], { encoding: 'utf8' });
 
 const app = await electron.launch({
   args: [root, '--use-mock-keychain'], cwd: root,
@@ -158,6 +212,78 @@ try {
   assert.match(second, /Fictional Ink Lab.*Different Workshop/s);
   assert.doesNotMatch(second, /Fictional Paper Lab|Cancel Cloud|Walkin Cloud|Pending Cloud|Held Moon/);
   console.log('PASS File menu, palette and Cmd-P dispatch the viewed register and suppress empty and in-flight workshop switches');
+
+  if (printPdfs) {
+    await chooseWorkshop(longWorkshop.title);
+    await screen.getByText(longPeople[0].name, { exact: true }).waitFor();
+    await app.evaluate((_electron, id) => {
+      globalThis.__attendwellFake.register(id).devicesList.push({
+        id: 'fictional-device', label: 'Fictional Device Sentinel', status: 'active',
+        pairedAt: new Date().toISOString(), lastSeenAt: null, revokedAt: null, appVersion: null, protocolVersion: null,
+        reportedPending: null, reportedHeld: null, oldestPendingAt: null, reportedAt: null,
+        checkInsReceived: 0, needsReview: 0, unmatchedCheckIns: 0,
+      });
+    }, longWorkshop.id);
+    await page.getByRole('button', { name: 'Reopen check-in' }).click();
+    await page.getByLabel('Check-in: Online').waitFor();
+    await page.getByText('Fictional Device Sentinel', { exact: true }).waitFor();
+    await screen.getByRole('button', { name: 'Here', exact: true }).click();
+    await search.fill('Paper');
+    await screen.getByRole('button', { name: 'Newest arrivals first' }).click();
+    await screen.getByRole('menuitemradio', { name: 'Name A–Z' }).click();
+    await screen.getByText(longPeople[0].name, { exact: true }).click();
+    await assertRows(longPeople.map((p) => [p.name, 'Here']));
+
+    const registerFile = join(registers, longWorkshop.id, 'register.json');
+    const state = async () => ({
+      register: await page.evaluate(async () => {
+        const { roster, workshopId } = await window.attendwell.sessionView();
+        return { workshopId, participants: roster.participants, conflicts: roster.conflicts, recent: localStorage.getItem('aw.recent') };
+      }),
+      bytes: readFileSync(registerFile),
+      mtime: statSync(registerFile).mtimeMs,
+      selected: await screen.locator('[aria-selected=true]').getAttribute('data-person'),
+      filter: await screen.getByRole('button', { pressed: true }).textContent(),
+      query: await search.inputValue(),
+    });
+    const before = await state();
+    assert.equal(before.selected, longPeople[0].id);
+    await page.keyboard.press('Meta+p');
+    await waitForCalls(5);
+    assert.deepEqual(await state(), before, 'Returning without printing leaves the live register and selection untouched');
+
+    const desktopPdf = join(run, 'desktop-register.pdf');
+    const webPdf = join(run, 'web-register.pdf');
+    const pdf = await app.evaluate(async ({ BrowserWindow }, options) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      if (window.isVisible()) throw new Error('Print fixture requires a hidden Electron window');
+      return (await window.webContents.printToPDF(options)).toString('base64');
+    }, pdfOptions);
+    writeFileSync(desktopPdf, Buffer.from(pdf, 'base64'));
+    assert.deepEqual(await state(), before, 'Rendering to PDF leaves the live register and selection untouched');
+    await printWebRegister(webPdf);
+
+    const desktopText = pdfText(desktopPdf);
+    const webText = pdfText(webPdf);
+    const printedNames = (text) => text.match(/Invented Paper Person \d{3}/g);
+    assert.deepEqual(printedNames(desktopText), longPeople.map((p) => p.name));
+    assert.deepEqual(printedNames(desktopText), printedNames(webText));
+    // Both print the same names in order with the web print's check-in marker; the status wording follows each register.
+    assert.equal(desktopText.match(/— checked in/g)?.length, longPeople.length);
+    assert.equal(webText.match(/— checked in/g)?.length, longPeople.length);
+    assert.doesNotMatch(webText, /@example\.invalid|Excluded Paper Person/);
+    assert.doesNotMatch(desktopText, /@example\.invalid|Excluded Paper Person|Different Workshop|Fictional Device Sentinel|trycloudflare|Pair an iPad|End check-in|Export CSV|Search people/);
+    const printedPages = desktopText.split('\f').filter((p) => p.trim());
+    assert.ok(printedPages.length > 1);
+    for (const text of printedPages) {
+      assert.match(text, /Fictional Pagination Lab/);
+      assert.match(text, /96 records shown/);
+      assert.match(text, /Invented Paper Person \d{3}/);
+    }
+    console.log(`PASS ${printedPages.length} desktop pages with repeated headings and all 96 filtered names in the same order as the web print`);
+    console.log(`Desktop PDF: ${desktopPdf}\nWeb PDF: ${webPdf}`);
+  }
+  assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => w.isVisible())), false);
   console.log(run);
 } finally {
   await app.close();

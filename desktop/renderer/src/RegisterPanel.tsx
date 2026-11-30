@@ -19,18 +19,26 @@ export function RegisterPrint({ workshop, rows }: { workshop: WorkshopSummary; r
   const when = [formatWorkshopDate(workshop.date), timeRange(workshop.startTime, workshop.endTime)].filter(Boolean).join(' · ');
   return (
     <section className="register-print">
-      <header>
-        <p>{when}</p>
-        <h1>{workshop.title}</h1>
-        <p>Session {workshop.id}</p>
-      </header>
       <table>
-        <caption>{rows.length} {rows.length === 1 ? 'record' : 'records'} shown</caption>
+        <colgroup><col /><col className="print-status-column" /></colgroup>
+        <thead>
+          <tr><td colSpan={2}>
+            <header>
+              <p className="print-date">{when}</p>
+              <h1>{workshop.title}</h1>
+              <p>Session {workshop.id}</p>
+            </header>
+            <div className="print-summary">
+              <span>{rows.length} {rows.length === 1 ? 'record' : 'records'} shown</span>
+              <span>Registration is separate from attendance.</span>
+            </div>
+          </td></tr>
+        </thead>
         <tbody>
           {rows.map((row) => (
             <tr key={row.id}>
               <td><strong>{row.name}</strong>{row.present ? ' — checked in' : ''}</td>
-              <td>{STATUS_LABELS[row.status]}</td>
+              <td><span className="print-status">{STATUS_LABELS[row.status]}</span></td>
             </tr>
           ))}
         </tbody>
