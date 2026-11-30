@@ -15,6 +15,16 @@ kbd { font: 11px ui-monospace, Menlo, Consolas, monospace; background: #eef1f4; 
 .none { color: var(--faint); }
 
 .app { height: 100%; display: flex; flex-direction: column; }
+.register-print { display: none; }
+
+@media print {
+  html, body, #root { height: auto; overflow: visible; }
+  body { background: white; }
+  .app { height: auto; display: block; }
+  .app > :not(.register-print) { display: none; }
+  .register-print { display: block; }
+}
+
 .toolbar { height: 56px; flex: none; background: var(--bar); border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 10px; padding: 0 14px; }
 .wt { display: flex; flex-direction: column; flex: 1; min-width: 0; }
 .wt b { font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
