@@ -1,5 +1,6 @@
 // What the main window and the Settings window's Connection page exchange with the main process (through the two preloads).
 import type { UpdateSnapshot } from '@app-patterns/updates';
+import type { ParticipantShortcut } from './participant-shortcut.ts';
 import type { SessionSelection, SessionView } from './session-model.ts';
 import type { ConnectionTest, NewWorkshop, RuntimeSnapshot, WorkshopListing, WorkshopSummary } from './runtime-types.ts';
 import type { NamesMapping, NamesSheetView, RecoverySheetView } from './names-model.ts';
@@ -43,6 +44,7 @@ export const CH = {
 /** Everything the session screen asks the main process to do. Arguments are checked by `parseSessionAction` before anything runs. */
 export type SessionAction =
   | { kind: 'show'; workshopId: string }
+  | { kind: 'participant-shortcut'; workshopId: string }
   | { kind: 'leave' }
   | { kind: 'start' }
   | { kind: 'retry' }
@@ -98,7 +100,7 @@ const id = (v: unknown): string => { const t = text(v, 120, 1); if (!ID.test(t))
 export function parseSessionAction(v: unknown): SessionAction {
   const o = (v ?? {}) as Record<string, unknown>;
   switch (o.kind) {
-    case 'show': return { kind: 'show', workshopId: id(o.workshopId) };
+    case 'show': case 'participant-shortcut': return { kind: o.kind, workshopId: id(o.workshopId) };
     case 'leave': case 'start': case 'retry': case 'end': case 'undo': case 'pair-new': case 'pair-close': case 'export-csv': return { kind: o.kind };
     case 'window': if (o.action !== 'open' && o.action !== 'extend' && o.action !== 'close') throw new Error('Bad argument'); return { kind: 'window', action: o.action };
     case 'mark': if (typeof o.present !== 'boolean') throw new Error('Bad argument'); return { kind: 'mark', id: id(o.id), present: o.present };
@@ -174,6 +176,8 @@ export interface AppSnapshot {
 
 export type Result<T = void> = ({ ok: true } & (T extends void ? unknown : { value: T })) | { ok: false; error: string };
 
+export type ParticipantShortcutAnswer = Result<{ participantShortcut: ParticipantShortcut | null }>;
+
 export interface AttendWellApi {
   state(): Promise<AppSnapshot>;
   onChanged(cb: (s: AppSnapshot) => void): () => void;
@@ -198,7 +202,9 @@ export interface AttendWellApi {
   /** The session screen: its current state, a push when it changes, what the organiser does, and the quit confirmation request. */
   sessionView(): Promise<SessionView>;
   onSession(cb: (v: SessionView) => void): () => void;
-  sessionAct(a: SessionAction): Promise<Result<{ leftovers?: string[]; path?: string | null }>>;
+  /** A read-only capability for the workshop currently on screen. A null shortcut means unavailable. */
+  sessionAct(a: Extract<SessionAction, { kind: 'participant-shortcut' }>): Promise<ParticipantShortcutAnswer>;
+  sessionAct(a: SessionAction): Promise<Result<{ leftovers?: string[]; path?: string | null; participantShortcut?: ParticipantShortcut | null }>>;
   /** The names and recovery sheets' actions (the same channel as sessionAct). */
   sheetAct(a: SessionAction): Promise<Result<SheetAnswer>>;
   /** The path of a file dropped on the window (Electron webUtils), for the recovery sheet's drop zone. */
