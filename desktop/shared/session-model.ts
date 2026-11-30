@@ -257,13 +257,13 @@ export function repairsIn(v: SessionView): ReturnType<typeof repairTargets> {
 }
 
 /** What the command registry needs to know about the session screen. */
-export function sessionCtxOf(v: SessionView, sel: SessionSelection): SessionCtx {
+export function sessionCtxOf(v: SessionView, sel: SessionSelection, shownRows = v.roster?.participants.length ?? 0): SessionCtx {
   const conn = connectionModel({ phase: v.phase, runtime: v.runtime, lastOnlineAt: v.lastOnlineAt, closedAt: v.closedAt, failedAt: v.failedAt, lastAddress: v.lastAddress, addressChangedAt: v.addressChangedAt });
   const people = v.roster?.participants ?? [];
   const repairs = repairsIn(v);
   return {
     phase: v.phase, registerOpen: v.registerOpen, pair: pairAvailability(v.phase, v.runtime, v.otherLive), canUndo: v.canUndo, hasAddress: conn.copy, canRetry: conn.retry,
-    hasPeople: people.length > 0, hasPresent: people.some((p) => p.present), otherLive: v.otherLive, person: sel.person, device: sel.device,
+    hasPeople: people.length > 0, shownRows, hasPresent: people.some((p) => p.present), otherLive: v.otherLive, person: sel.person, device: sel.device,
     repairName: repairs.length === 1 ? repairs[0]!.label : null,
   };
 }

@@ -151,9 +151,13 @@ describe('commands on the session screen', () => {
   test('Email review needs someone who is here', () => {
     expect(why('review.email', ctx(view({ phase: 'closed', runtime: idle })))).toBe('Nobody is checked in yet.');
   });
-  test('the name list and recovery commands are on; printing stays disabled with a reason (a later release)', () => {
+  test('name lists and recovery are available; printing requires people and shown rows', () => {
     for (const id of ['names.paste', 'names.import', 'ipad.import-recovery']) expect(why(id, ctx(view())), id).toBeNull();
-    expect(why('register.print', ctx(view()))).toBe('Not available yet in this version.');
+    const empty = view({ roster: { participants: [], conflicts: [] } });
+    expect(why('register.print', ctx(empty))).toBe('The register has no people yet.');
+    const filtered = { ...ctx(view()), session: sessionCtxOf(view(), NO_SELECTION, 0) };
+    expect(why('register.print', filtered)).toBe('Nobody matches this filter or search.');
+    expect(why('register.print', ctx(view()))).toBeNull();
   });
   test('exactly one iPad needing pairing again is named for the ⇧⌘N command', () => {
     const d = { id: 'd1', label: 'Door iPad', status: 'active' as const, pairedAt: new Date(2026, 9, 30, 12).toISOString(), lastSeenAt: new Date(2026, 9, 30, 12, 30).toISOString(), revokedAt: null, appVersion: '1.0.0', protocolVersion: 1,

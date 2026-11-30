@@ -28,7 +28,7 @@ const LOCK: Array<[string, string, string, string]> = [
   ['register.find', 'Find a person', '⌘F', 'Edit'], ['register.check-in', 'Check in the selected person', '⌘↵', 'Session'], ['register.undo', 'Undo the last attendance change', '⌘Z', 'Session'],
   ['register.show-all', 'Show everyone', '⌘1', 'View'], ['register.show-here', 'Show who is here', '⌘2', 'View'], ['register.show-not-yet', 'Show who is not here yet', '⌘3', 'View'],
   ['register.show-held', 'Show held for review', '⌘4', 'View'], ['register.sort', 'Change sort order', '', 'View'], ['register.next', 'Next person', '↓', ''], ['register.previous', 'Previous person', '↑', ''],
-  ['register.print', 'Print the register…', '', 'Session'], ['held.check-in', 'Check in (held for review)', '', ''], ['held.keep-not-checked-in', 'Keep not checked in', '', ''],
+  ['register.print', 'Print the register…', '⌘⌥P', 'Session'], ['held.check-in', 'Check in (held for review)', '', ''], ['held.keep-not-checked-in', 'Keep not checked in', '', ''],
   ['person.add', 'Add person', '⌘⌥N', 'Session'], ['ipad.pair', 'Pair an iPad', '⌘⇧N', 'Session'], ['ipad.pair-again', 'Pair again', '', 'Session'], ['ipad.rename', 'Rename iPad…', '', ''],
   ['ipad.revoke', 'Revoke iPad…', '', ''], ['ipad.import-recovery', 'Import iPad recovery file…', '', 'Session'], ['connection.copy-address', 'Copy check-in address', '⌘⌥C', 'Session'],
   ['connection.retry', 'Retry connection', '⌘⇧R', 'Session'], ['connection.test', 'Test connection', '', ''], ['review.email', 'Email review…', '⌘E', 'Session'], ['export.csv', 'Export CSV…', '⌘⇧E', 'Session'],

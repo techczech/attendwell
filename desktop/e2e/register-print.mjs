@@ -120,18 +120,32 @@ try {
     };
   });
   const nativePrint = (click = false) => app.evaluate(({ Menu, BrowserWindow }, click) => {
-    const item = Menu.getApplicationMenu().items.find((m) => m.label === 'File')
+    const item = Menu.getApplicationMenu().items.find((m) => m.label === 'Session')
       ?.submenu.items.find((entry) => entry.label === 'Print the register…');
     if (click && item?.enabled) item.click(item, BrowserWindow.getAllWindows()[0], {});
     return item ? { enabled: item.enabled, accelerator: item.accelerator } : null;
   }, click);
+  const expectNativeAvailability = (enabled) => app.evaluate(async ({ Menu }, enabled) => {
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      const item = Menu.getApplicationMenu().items.find((m) => m.label === 'Session')
+        ?.submenu.items.find((entry) => entry.label === 'Print the register…');
+      if (item?.enabled === enabled) return;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    throw new Error(`Session print menu did not become enabled=${enabled}`);
+  }, enabled);
   const openPrintPalette = async () => {
     await page.keyboard.press('Meta+Shift+P');
     const palette = page.getByRole('dialog', { name: 'Command palette' });
     await palette.getByRole('textbox').fill('Print the register');
     return palette.getByRole('option', { name: /Print the register/ });
   };
-  assert.deepEqual(await nativePrint(), { enabled: false, accelerator: 'Cmd+P' });
+  const printButton = page.getByRole('button', { name: 'Print', exact: true });
+  const notice = page.locator('.statusbar .notice');
+  assert.equal(await printButton.isDisabled(), true);
+  assert.equal(await printButton.getAttribute('title'), 'The register has no people yet.');
+  assert.deepEqual(await nativePrint(), { enabled: false, accelerator: 'Cmd+Alt+P' });
   assert.equal(await (await openPrintPalette()).getAttribute('aria-disabled'), 'true');
   await page.keyboard.press('Escape');
   await chooseWorkshop(workshop.title);
@@ -176,13 +190,35 @@ try {
   await printCommand.click();
   await waitForCalls(1);
 
-  // Cmd-P also works while focus is in the register search field.
+  // Print is rebindable and the displaced shortcut respects typing focus.
   await search.focus();
+  await page.keyboard.press('Meta+Alt+p');
+  assert.deepEqual(await calls(), [prior]);
+  await search.blur();
   await page.keyboard.press('Meta+p');
+  assert.deepEqual(await calls(), [prior]);
+  await page.keyboard.press('Meta+Alt+p');
   await waitForCalls(2);
-  assert.deepEqual(await nativePrint(true), { enabled: true, accelerator: 'Cmd+P' });
+  assert.deepEqual(await nativePrint(true), { enabled: true, accelerator: 'Cmd+Alt+P' });
   await waitForCalls(3);
-  assert.deepEqual(await calls(), [prior, prior, prior]);
+  await printButton.click();
+  await waitForCalls(4);
+  assert.deepEqual(await calls(), [prior, prior, prior, prior]);
+
+  await search.fill('Nobody In This Fixture');
+  await assertRows([]);
+  assert.equal(await printButton.isDisabled(), true);
+  assert.equal(await printButton.getAttribute('title'), 'Nobody matches this filter or search.');
+  await expectNativeAvailability(false);
+  assert.equal(await (await openPrintPalette()).getAttribute('aria-disabled'), 'true');
+  await page.keyboard.press('Escape');
+  await search.blur();
+  await page.keyboard.press('Meta+Alt+p');
+  await notice.filter({ hasText: /^Print the register…: Nobody matches this filter or search\.$/ }).waitFor();
+  assert.equal((await calls()).length, 4);
+  await search.fill('cloud');
+  await assertRows([['Cancel Cloud', 'Cancelled'], ['Pending Cloud', 'Not yet'], ['Walkin Cloud', 'Walk-in']]);
+  await expectNativeAvailability(true);
 
   // Hold a switch before the main process changes its session. The visible old register is still behind the picker.
   await app.evaluate(({ ipcMain }, targetId) => {
@@ -198,21 +234,28 @@ try {
   }, secondWorkshop.id);
   await chooseWorkshop(secondWorkshop.title);
   await app.evaluate(() => globalThis.printSwitchStarted);
-  assert.deepEqual(await nativePrint(true), { enabled: true, accelerator: 'Cmd+P' });
-  // Wait for the renderer to receive any queued menu command before completing the switch.
-  await page.evaluate(() => window.attendwell.sessionView());
-  assert.equal((await calls()).length, 3, 'Print cannot dispatch the old workshop while a switch is pending');
+  const opening = notice.filter({ hasText: /^The register is still opening\.$/ });
+  await search.blur();
+  await page.keyboard.press('Meta+Alt+p');
+  await opening.waitFor();
+  assert.equal((await calls()).length, 4, 'The shortcut cannot print the old workshop while a switch is pending');
+  await opening.waitFor({ state: 'hidden' });
+  await printButton.click();
+  await opening.waitFor();
+  assert.equal((await calls()).length, 4, 'The button cannot print the old workshop while a switch is pending');
   await app.evaluate(() => globalThis.finishPrintSwitch());
 
   await screen.getByText(secondPerson.name, { exact: true }).waitFor();
   await assertRows([[secondPerson.name, 'Not yet']]);
-  assert.deepEqual(await nativePrint(true), { enabled: true, accelerator: 'Cmd+P' });
-  await waitForCalls(4);
+  await expectNativeAvailability(true);
+  assert.deepEqual(await nativePrint(true), { enabled: true, accelerator: 'Cmd+Alt+P' });
+  await waitForCalls(5);
   const second = (await calls()).at(-1);
   assert.match(second, /Fictional Ink Lab.*Different Workshop/s);
   assert.doesNotMatch(second, /Fictional Paper Lab|Cancel Cloud|Walkin Cloud|Pending Cloud|Held Moon/);
-  console.log('PASS File menu, palette and Cmd-P dispatch the viewed register and suppress empty and in-flight workshop switches');
-
+  const rebound = await page.evaluate(() => window.attendwell.rebind('register.print', '⌘⌥⇧P'));
+  assert.equal(rebound.ok, true, 'the print shortcut can be rebound');
+  console.log('PASS Session menu, palette, Print button and Cmd-Option-P dispatch the viewed register; empty views and pending switches cannot print');
   if (printPdfs) {
     await chooseWorkshop(longWorkshop.title);
     await screen.getByText(longPeople[0].name, { exact: true }).waitFor();
@@ -248,8 +291,8 @@ try {
     });
     const before = await state();
     assert.equal(before.selected, longPeople[0].id);
-    await page.keyboard.press('Meta+p');
-    await waitForCalls(5);
+    await printButton.click();
+    await waitForCalls(6);
     assert.deepEqual(await state(), before, 'Returning without printing leaves the live register and selection untouched');
 
     const desktopPdf = join(run, 'desktop-register.pdf');

@@ -25,6 +25,7 @@ export interface SessionActions {
   onMark(id: string, present: boolean): void;
   onResolve(id: string, action: 'check-in' | 'dismiss'): void;
   onExport(): void;
+  onPrint(): void;
   onReview(): void;
   onSelectDevice(id: string): void;
   onRenameDevice(id: string): void;
@@ -46,6 +47,7 @@ export interface SessionScreenProps {
   bindings: Record<string, string>;
   platform: 'mac' | 'win';
   now: number;
+  printReason: string | null;
   actions: SessionActions;
 }
 
@@ -86,6 +88,7 @@ export function SessionScreen(p: SessionScreenProps): JSX.Element {
         {tb.closedMarker ? <span className="btn marker" aria-label="Check-in closed"><Icon name="circle-check" />Check-in closed</span> : null}
         {tb.readOnlyMarker ? <span className="btn marker" aria-label="Read only"><Icon name="lock" />Read only</span> : null}
         {tb.readOnlyMarker && roster.participants.length > 0 ? <button type="button" className="btn" onClick={a.onExport}><Icon name="file-down" />Export CSV</button> : null}
+        {!showSummary ? <button type="button" className="btn" onClick={a.onPrint} disabled={p.printReason !== null} title={p.printReason ?? undefined}><Icon name="printer" />Print</button> : null}
         {tb.start ? <button type="button" className="btn primary" onClick={a.onStart} disabled={sv.busy || sv.otherLive} title={sv.otherLive ? "Another workshop's check-in is open. End it first." : undefined}><Icon name="play" />Start check-in</button> : null}
         {tb.reopen ? <button type="button" className="btn" onClick={a.onReopen} disabled={sv.busy || sv.otherLive} title={sv.otherLive ? "Another workshop's check-in is open. End it first." : undefined}><Icon name="rotate-ccw" />Reopen check-in</button> : null}
       </div>
@@ -93,7 +96,7 @@ export function SessionScreen(p: SessionScreenProps): JSX.Element {
         <RegisterPanel view={p.register} ui={p.ui} phase={sv.phase} editable={editable} readOnlyBanner={readOnlyBanner}
           summary={showSummary ? { closedAt: clockOf(sv.closedAt), arrived: sum.here, total: sum.total, walkIns: sum.walkIns, held: sum.held } : null}
           repair={banner} repairChord={pairChord} platform={p.platform} rosterError={sv.rosterError} busy={sv.busy}
-          onUi={a.onUi} onMark={a.onMark} onResolve={a.onResolve} onRepair={() => a.onPair(banner?.targetId ?? undefined)} onExport={a.onExport} onReview={a.onReview}
+          onUi={a.onUi} onMark={a.onMark} onResolve={a.onResolve} onRepair={() => a.onPair(banner?.targetId ?? undefined)} onExport={a.onExport} onPrint={a.onPrint} printReason={p.printReason} onReview={a.onReview}
           canAddNames={sv.phase !== 'ending'} onPasteNames={a.onPasteNames} onImportNames={a.onImportNames} />
         <aside className="rail" aria-label="Connection and iPads">
           {sv.windowError ? <div className="warn-card" role="alert"><Icon name="circle-alert" size={16} /><span>{sv.windowError}</span></div> : null}
