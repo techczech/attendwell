@@ -1,6 +1,6 @@
 import {expect,test} from 'bun:test';
 import {once} from 'node:events';
-import {existsSync,lstatSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {existsSync,lstatSync,mkdirSync,readdirSync,readFileSync,writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {fixtureRegisterCommand} from '../../tests/desktop-fixture-tools.ts';
 import {removeTempDir} from '../../tests/service-spawn.ts';
@@ -209,3 +209,33 @@ test.skipIf(process.platform==='win32')('a crashed, stopped and relaunched regis
   for(const marker of markers)expect(readFileSync(marker,'utf8')).toBe('Unrelated fixture entry');
  });
 },30000);
+
+test.skipIf(process.platform==='win32')('refusing an oversize fallback path preserves unrelated entries and leaves no fallback directory',async()=>{
+ await withFallbackFixture(async({rt,gatewayPort},root)=>{
+  const refusalRoot=path.join(root,'too-long-for-a-unix-socket-'.repeat(3));
+  mkdirSync(refusalRoot,{mode:0o700});
+  const marker=path.join(refusalRoot,'keep.txt');
+  writeFileSync(marker,'Unrelated refusal fixture entry',{mode:0o600});
+  const before=readdirSync(refusalRoot);
+  process.env.TMPDIR=refusalRoot;
+  expect(Buffer.byteLength(path.join(refusalRoot,'attendwell-00000000',SOCKET_NAME))).toBeGreaterThanOrEqual(104);
+  const workshop=rt.workshops.create({title:'Fictional Socket Refusal',date:'2031-04-02'});
+  rt.openWorkshop(workshop.id);
+
+  const snapshots:RuntimeSnapshot[]=[];
+  rt.status.on('change',(snapshot:RuntimeSnapshot)=>snapshots.push(snapshot));
+  await expect(rt.startSession()).rejects.toThrow('The register would not start for this workshop.');
+  // Startup reports the failure before teardown returns the service to off.
+  expect(snapshots.find(snapshot=>snapshot.service.state==='failed')?.service).toMatchObject({
+   state:'failed',reason:'will-not-start',detail:'The temporary folder path is too long for a private socket.',
+  });
+  expect(rt.status.get()).toMatchObject({session:'idle',service:{state:'off'},tunnel:{state:'off'}});
+  expect(rt.childPids()).toEqual({service:null,tunnel:null,lease:null});
+  expect(await portAcceptsConnections(gatewayPort())).toBe(false);
+  expect(await rt.shutdown()).toEqual({clean:true,leftovers:[]});
+  expect(readFileSync(marker,'utf8')).toBe('Unrelated refusal fixture entry');
+
+  // The refusal must leave the temporary parent as it was, even if startup never records an owned fallback.
+  expect(readdirSync(refusalRoot)).toEqual(before);
+ });
+},25000);

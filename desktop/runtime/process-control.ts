@@ -242,10 +242,10 @@ const SOCKET_NAME='p-000000000000.sock';
 export function participantSocketDir(runDir:string):{dir:string;owned:boolean}{
  if(Buffer.byteLength(path.join(runDir,SOCKET_NAME))<100)return {dir:runDir,owned:false};
  const made=path.join(realpathSync.native(os.tmpdir()),`attendwell-${randomBytes(4).toString('hex')}`);
+ if(Buffer.byteLength(path.join(made,SOCKET_NAME))>=104)throw new Error('The temporary folder path is too long for a private socket.');
  mkdirSync(made,{mode:0o700});
  const st=lstatSync(made);
  if(!st.isDirectory()||(st.mode&0o077)!==0||(process.getuid&&st.uid!==process.getuid()))throw new Error('Could not make a private folder for the register.');
- if(Buffer.byteLength(path.join(made,SOCKET_NAME))>=104)throw new Error('The temporary folder path is too long for a private socket.');
  return {dir:made,owned:true};
 }
 export const newParticipantSocket=(dir:string)=>path.join(dir,`p-${randomBytes(6).toString('hex')}.sock`);
