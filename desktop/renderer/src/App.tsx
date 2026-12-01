@@ -56,6 +56,8 @@ export function App(): JSX.Element | null {
   const [recent, setRecent] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem('aw.recent') ?? '[]') as string[]; } catch { return []; } });
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const started = useRef(false);
+  const pendingWorkshopOpens = useRef(0);
+  const lastOpenedWorkshopId = useRef<string | null>(null);
 
   useEffect(() => {
     void api.state().then((s) => setSnap(s));
@@ -90,6 +92,10 @@ export function App(): JSX.Element | null {
     () => buildRegister(sv?.roster ?? { participants: [], conflicts: [] }, { filter: ui.filter, sort: ui.sort, query: ui.query, readOnly }),
     [sv?.roster, ui.filter, ui.sort, ui.query, readOnly],
   );
+  const sessionWorkshop = snap ? allWorkshops(snap.listing).find((w) => w.id === sessionId) ?? null : null;
+  const printWorkshop = view === 'session' && sv?.roster && sv.workshopId === sessionWorkshop?.id ? sessionWorkshop : null;
+  const printWorkshopId = printWorkshop?.id;
+  const shownRows = printWorkshopId ? register.rows.length : 0;
   const selection: SessionSelection = useMemo(() => {
     const row = register.rows.find((r) => r.id === ui.selectedId);
     const dev = sv?.devices?.devices.find((d) => d.id === deviceId);
@@ -101,10 +107,16 @@ export function App(): JSX.Element | null {
     view, workshopCount: countWorkshops(snap.listing), selectedWorkshop: view === 'library' && selectedId !== null,
     liveSession: snap.runtime.session !== 'idle', exampleOffered: snap.exampleId !== null && !snap.exampleRemoved,
     whatsNewAvailable: snap.update.whatsNew !== null,
-    session: view === 'session' && sv ? sessionCtxOf(sv, selection) : null,
-  }), [snap, view, selectedId, sv, selection]);
+    session: view === 'session' && sv ? sessionCtxOf(sv, selection, shownRows) : null,
+  }), [snap, view, selectedId, sv, selection, shownRows]);
+  const printReason = registry.byId('register.print')!.available!(ctx);
 
-  useEffect(() => { if (view) void api.reportView({ view, selectedWorkshop: ctx.selectedWorkshop, selection }); }, [view, ctx.selectedWorkshop, selectionKey]);
+  useEffect(() => {
+    if (view) void api.reportView({
+      view, selectedWorkshop: ctx.selectedWorkshop, selection,
+      ...(printWorkshopId ? { register: { workshopId: printWorkshopId, shownRows } } : {}),
+    });
+  }, [view, ctx.selectedWorkshop, selectionKey, printWorkshopId, shownRows]);
   useEffect(() => { if (snap) document.documentElement.style.setProperty('--base', `${TEXT_SIZE_PX[snap.textSize] ?? 13}px`); }, [snap?.textSize]);
 
   const flash = useCallback((text: string) => {
@@ -131,10 +143,16 @@ export function App(): JSX.Element | null {
   }, [view]);
   const open = useCallback(async (id: string) => {
     setOverlay(null);
-    const r = await api.openWorkshop(id);
-    if (!r.ok) { flash(r.error); return; }
-    setSessionId(id);
-    setView('session');
+    pendingWorkshopOpens.current += 1;
+    try {
+      const r = await api.openWorkshop(id);
+      if (!r.ok) { flash(r.error); return; }
+      lastOpenedWorkshopId.current = id;
+      setSessionId(id);
+      setView('session');
+    } finally {
+      pendingWorkshopOpens.current -= 1;
+    }
   }, [flash]);
 
   // The sheet shows a refusal from the register itself (its error state, with Try again). A refusal before any code was asked for
@@ -180,8 +198,19 @@ export function App(): JSX.Element | null {
     if (!snap || !view) return;
     const def = registry.byId(id);
     if (!def) return;
+    // Menu, shortcut and button events can arrive before the new workshop is on screen.
+    if (id === 'register.print' && (pendingWorkshopOpens.current > 0
+      || (view === 'session' && (sv?.workshopId !== sessionId || (lastOpenedWorkshopId.current && lastOpenedWorkshopId.current !== sessionId))))) {
+      flash('The register is still opening.');
+      return;
+    }
     const why = def.available ? def.available(ctx) : null;
     if (why) { flash(`${def.label}: ${why}`); return; }
+    if (id === 'register.print') {
+      setOverlay((current) => current?.kind === 'palette' ? null : current);
+      window.print();
+      return;
+    }
     setRecent((r) => { const n = [id, ...r.filter((x) => x !== id)].slice(0, 6); try { localStorage.setItem('aw.recent', JSON.stringify(n)); } catch { /* storage off */ } return n; });
     switch (id) {
       case 'app.palette': setOverlay({ kind: 'palette', scope: 'all' }); return;
@@ -231,7 +260,7 @@ export function App(): JSX.Element | null {
       case 'workshop.reveal': setOverlay(null); if (selectedId) void api.runCommand(id, selectedId); return;
       default: setOverlay(null); void api.runCommand(id, arg); void api.noteRan(id);
     }
-  }, [snap, view, ctx, selectedId, flash, showAll, open, ui, register.rows, sv, deviceId, act, setUi, withWorkshop, chooseNamesFile]);
+  }, [snap, view, ctx, sessionId, selectedId, flash, showAll, open, ui, register.rows, sv, deviceId, act, setUi, withWorkshop, chooseNamesFile]);
 
   // The one key handler: the registry decides what a key does.
   const runRef = useRef(run);
@@ -261,8 +290,6 @@ export function App(): JSX.Element | null {
 
   if (!snap || !view) return null;
   const folderPath = snap.registersFolderPath;
-  const live = allWorkshops(snap.listing);
-  const sessionWorkshop = live.find((w) => w.id === sessionId) ?? null;
   const gs = getStartedButton({ setupDone: snap.setupDone, exampleOpened: snap.exampleOpened, exampleRemoved: snap.exampleRemoved, hiddenSetting: snap.getStartedHidden });
   const statusLeft = view === 'session' && sessionId ? sessionStatusText(folderPath, snap.home, sessionId) : view === 'first-run' ? 'Not set up yet'
     : `${shortPath(folderPath, snap.home)} · ${countWorkshops(snap.listing) === 0 ? 'empty' : `${countWorkshops(snap.listing)} workshops`}`;
@@ -270,9 +297,7 @@ export function App(): JSX.Element | null {
   const liveCounts = sv?.roster && sv.workshopId === snap.runtime.workshopId ? register.counts : null;
   return (
     <div className="app">
-      {view === 'session' && sv?.roster && sessionWorkshop && sv.workshopId === sessionWorkshop.id ? (
-        <RegisterPrint workshop={sessionWorkshop} rows={register.rows} />
-      ) : null}
+      {printWorkshop ? <RegisterPrint workshop={printWorkshop} view={register} ui={ui} /> : null}
       {view === 'first-run' ? (
         <FirstRun registersFolder={snap.registersFolder} home={snap.home} today={snap.today} platform={snap.platform}
           onDone={(id) => { setSessionId(id); setView('session'); }} />
@@ -288,13 +313,13 @@ export function App(): JSX.Element | null {
           onHide={() => void api.setGetStartedHidden(true)} onLibrary={showAll} />
       ) : (
         sv ? (
-          <SessionScreen sv={sv} workshop={sessionWorkshop} register={register} ui={ui} selectedDeviceId={deviceId} searchTick={regSearchTick} bindings={snap.bindings} platform={snap.platform} now={now}
+          <SessionScreen sv={sv} workshop={sessionWorkshop} register={register} ui={ui} selectedDeviceId={deviceId} searchTick={regSearchTick} bindings={snap.bindings} platform={snap.platform} now={now} printReason={printReason}
             actions={{
               onUi: setUi, onShowAll: showAll, onStart: () => void act({ kind: 'start' }), onEnd: () => setOverlay({ kind: 'end' }), onReopen: () => void act({ kind: 'start' }),
               onAdd: () => setOverlay({ kind: 'add-person' }), onPair: startPair, onCopyAddress: () => void act({ kind: 'copy', what: 'address' }, 'Check-in address copied'),
               onRetry: () => void act({ kind: 'retry' }),
               onWindow: (action) => void act({ kind: 'window', action }, action === 'close' ? 'Check-in on the iPad is closed.' : 'Check-in on the iPad is open.'), onMark: (id, present) => void act({ kind: 'mark', id, present }),
-              onResolve: (id, action) => void act({ kind: 'resolve', id, action }), onExport: () => void exportCsv(), onReview: () => setOverlay({ kind: 'review' }),
+              onResolve: (id, action) => void act({ kind: 'resolve', id, action }), onExport: () => void exportCsv(), onPrint: () => run('register.print'), onReview: () => setOverlay({ kind: 'review' }),
               onSelectDevice: setDeviceId, onRenameDevice: (id) => setOverlay({ kind: 'rename', id }), onRevokeDevice: (id) => setOverlay({ kind: 'revoke', id }),
               onDismissHold: (id) => void act({ kind: 'dismiss-hold', id }), onChooseFolder: () => void api.chooseFolder().then((p) => { if (p) void api.setRegistersFolder(p); }),
               onPasteNames: () => run('names.paste'), onImportNames: () => run('names.import'), onImportRecovery: () => run('ipad.import-recovery'),

@@ -15,17 +15,32 @@ import { Keys } from './Keys.tsx';
 export interface RegisterUi { filter: RegisterFilter; sort: RegisterSort; query: string; selectedId: string | null }
 
 /** The web register's two print columns, using the desktop register's already filtered and ordered rows. */
-export function RegisterPrint({ workshop, rows }: { workshop: WorkshopSummary; rows: readonly RegisterRow[] }): JSX.Element {
+export function RegisterPrint({ workshop, view, ui }: {
+  workshop: WorkshopSummary; view: RegisterView; ui: Pick<RegisterUi, 'filter' | 'query'>;
+}): JSX.Element {
+  const { rows, totalRows, headline } = view;
+  const query = ui.query.trim();
+  const summary = ui.filter === 'all' && !query
+    ? `${totalRows} ${totalRows === 1 ? 'person' : 'people'} · ${headline}`
+    : [
+      `${rows.length} of ${totalRows} shown`, FILTER_LABELS[ui.filter],
+      ...(query ? [`search “${query}”`] : []), `Whole register: ${headline}`,
+    ].join(' · ');
   const when = [formatWorkshopDate(workshop.date), timeRange(workshop.startTime, workshop.endTime)].filter(Boolean).join(' · ');
   return (
     <section className="register-print">
-      <header>
-        <p>{when}</p>
-        <h1>{workshop.title}</h1>
-        <p>Session {workshop.id}</p>
-      </header>
       <table>
-        <caption>{rows.length} {rows.length === 1 ? 'record' : 'records'} shown</caption>
+        <colgroup><col /><col className="print-status-column" /></colgroup>
+        <thead>
+          <tr><td colSpan={2}>
+            <header>
+              <p className="print-date">{when}</p>
+              <h1>{workshop.title}</h1>
+              <p>Session {workshop.id}</p>
+            </header>
+            <p className="print-summary">{summary}</p>
+          </td></tr>
+        </thead>
         <tbody>
           {rows.map((row) => (
             <tr key={row.id}>
@@ -57,6 +72,8 @@ export interface RegisterPanelProps {
   onResolve(id: string, action: 'check-in' | 'dismiss'): void;
   onRepair(): void;
   onExport(): void;
+  printReason: string | null;
+  onPrint(): void;
   onReview(): void;
   /** Name lists can be added now (any phase but closing). */
   canAddNames: boolean;
@@ -112,6 +129,7 @@ export function RegisterPanel(p: RegisterPanelProps): JSX.Element {
           <span className="s-fig"><b>{p.summary.held}</b> held for review</span>
           <span className="grow" />
           <button type="button" className="btn primary" onClick={p.onExport}><Icon name="file-down" />Export CSV</button>
+          <button type="button" className="btn primary" onClick={p.onPrint} disabled={p.printReason !== null} title={p.printReason ?? undefined}><Icon name="printer" />Print</button>
           <button type="button" className="btn" onClick={p.onReview}><Icon name="mail" />Email review</button>
         </div>
       ) : null}

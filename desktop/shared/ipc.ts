@@ -185,7 +185,7 @@ export interface AttendWellApi {
   onCommand(cb: (id: string) => void): () => void;
   runCommand(id: string, arg?: string): Promise<void>;
   /** The window tells main which view it shows and whether a workshop is selected, so the menu can enable what applies. */
-  reportView(v: { view: string; selectedWorkshop: boolean; selection?: SessionSelection }): Promise<void>;
+  reportView(v: { view: string; selectedWorkshop: boolean; selection?: SessionSelection; register?: { workshopId: string; shownRows: number } }): Promise<void>;
   createWorkshop(input: NewWorkshop): Promise<Result<WorkshopSummary>>;
   openWorkshop(id: string): Promise<Result>;
   createExample(): Promise<Result<WorkshopSummary>>;

@@ -82,6 +82,8 @@ export interface RegisterCounts { total: number; here: number; notYet: number; h
 
 export interface RegisterView {
   rows: RegisterRow[];
+  /** Unfiltered rows, including cancelled bookings and held check-ins without a booking. */
+  totalRows: number;
   counts: RegisterCounts;
   /** "12 of 28 here" (live) or "26 of 28 attended" (read only). */
   headline: string;
@@ -175,7 +177,7 @@ export function buildRegister(roster: Roster, q: RegisterQuery): RegisterView {
     return !needle || fold(r.name).includes(needle) || fold(r.email ?? '').includes(needle);
   });
   return {
-    rows: sortRows(kept, q.sort, q.readOnly), counts,
+    rows: sortRows(kept, q.sort, q.readOnly), totalRows: all.length, counts,
     headline: `${counts.here} of ${counts.total} ${q.readOnly ? 'attended' : 'here'}`,
     progress: counts.total === 0 ? 0 : Math.min(1, counts.here / counts.total),
     noMatch: kept.length === 0 && all.length > 0, empty: all.length === 0,
