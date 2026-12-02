@@ -3,12 +3,12 @@
 // every write goes to the register service through the organiser client, the same path a live session uses, so there is one write
 // path. With check-in open that is the live service; otherwise the runtime opens the workshop's register on loopback for as long as
 // a sheet needs it (RuntimePort.openRegister), with no check-in address.
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
 import { MAX_LIST_ROWS, PLAN_CHANGED } from '../../server/names-list.ts';
 import type { Result } from '../shared/ipc.ts';
-import type { NameRow, NamesMapping, NamesPlan, NamesSheetView, RecoveryReport, RecoverySheetView } from '../shared/names-model.ts';
+import type { NameRow, NamesMapping, NamesPlan, NamesSheetView, RecoverySheetView } from '../shared/names-model.ts';
 import type { RegisterLease } from '../shared/runtime-types.ts';
 import { columnLabels, decodeText, detectMapping, parseDelimited, parsePaste, rowsFromTable } from './names-parse.ts';
 import { OrganiserError, type OrganiserClient, type OrganiserFactory } from './organiser-client.ts';
@@ -66,7 +66,7 @@ interface NamesState {
   token: string | null;
   written: boolean;
 }
-interface RecoveryState { kind: 'recovery'; workshopId: string; filename: string; file: unknown; report: RecoveryReport | null }
+interface RecoveryState { kind: 'recovery'; workshopId: string; filename: string; file: unknown; token: string }
 
 const trimRows = (rows: string[][]): string[][] => {
   const out = rows.slice();
@@ -83,10 +83,12 @@ const tokenOf = (s: NamesState): string => createHash('sha256').update(JSON.stri
 const hasStatus = (s: NamesState): boolean => s.rows.some((r) => !!r.status?.trim());
 const updating = (s: NamesState): boolean => s.updateBookings && hasStatus(s);
 const request = (s: NamesState, planKey?: string) => ({ source: { kind: s.source, filename: s.filename, sha256: s.sha256 }, rows: s.rows.map(bound), ...(updating(s) ? { updateBookings: true } : {}), ...(planKey ? { planKey } : {}) });
+const SHEET_CHANGED = 'The sheet was closed or changed. Try again.';
 const CHANGED = 'The list changed after the preview. Check the new preview, then add.';
 
 export class NamesService {
   private state: NamesState | RecoveryState | null = null;
+  private recoveryRequest: string | null = null;
   private lease: { id: string; lease: RegisterLease } | null = null;
   /** Bumped when the sheet closes or moves to another workshop: a register still being opened for the old one is stopped as it arrives. */
   private gen = 0;
@@ -130,7 +132,7 @@ export class NamesService {
       o.dropped = true;
       try { await lease.release(); } catch { /* the runtime stops it at quit */ }
     }
-    throw new OrganiserError('The sheet was closed or changed. Try again.', 0);
+    throw new OrganiserError(SHEET_CHANGED, 0);
   }
 
   private async releaseLease(): Promise<void> {
@@ -149,6 +151,7 @@ export class NamesService {
   }
 
   private async preview(s: NamesState): Promise<Result<NamesSheetView>> {
+    this.recoveryRequest = null;
     s.plan = null;
     s.token = null;
     this.state = s;
@@ -245,35 +248,42 @@ export class NamesService {
   /** Read an iPad's recovery file and preview what importing it would record. */
   async openRecovery(workshopId: string, path: string): Promise<Result<RecoverySheetView>> {
     const filename = basename(path).slice(0, 250);
+    const token = randomBytes(32).toString('hex');
+    this.recoveryRequest = token;
     try {
       if (extname(path).toLowerCase() !== '.json') throw new FileError('Choose the .attendance-recovery.json file the iPad saved.');
       const bytes = await this.read(path, MAX_RECOVERY_FILE);
+      if (this.recoveryRequest !== token) return { ok: false, error: SHEET_CHANGED };
       let file: unknown;
       try { file = JSON.parse(decodeText(bytes)); } catch { throw new FileError('This is not an iPad recovery file.'); }
       if ((file as { format?: unknown } | null)?.format !== 'attendance-recovery') throw new FileError('This is not an iPad recovery file.');
-      const s: RecoveryState = { kind: 'recovery', workshopId, filename, file, report: null };
-      this.state = s;
       const c = await this.client(workshopId);
-      s.report = await c.importRecovery(file, true);
-      return { ok: true, value: { filename, report: s.report, error: null } };
+      if (this.recoveryRequest !== token) return { ok: false, error: SHEET_CHANGED };
+      const report = await c.importRecovery(file, true);
+      if (this.recoveryRequest !== token) return { ok: false, error: SHEET_CHANGED };
+      this.state = { kind: 'recovery', workshopId, filename, file, token };
+      return { ok: true, value: { filename, report, token, error: null } };
     } catch (e) { return fail(e, 'That file could not be read.'); }
   }
 
-  /** Record the check-ins. Importing the same file again records nothing new. */
-  async importRecovery(): Promise<Result<RecoverySheetView>> {
+  /** Commit the file shown in this workshop's preview. The register evaluates it again inside the write. */
+  async importRecovery(workshopId: string | null, token: string): Promise<Result<RecoverySheetView>> {
     const s = this.state;
     if (s?.kind !== 'recovery') return { ok: false, error: 'Choose a recovery file first.' };
+    if (s.workshopId !== workshopId || s.token !== token) return { ok: false, error: SHEET_CHANGED };
     try {
       const c = await this.client(s.workshopId);
-      s.report = await c.importRecovery(s.file, false);
-      await this.releaseLease();
+      if (this.state !== s) return { ok: false, error: SHEET_CHANGED };
+      const report = await c.importRecovery(s.file, false);
+      if (this.state === s && this.recoveryRequest === token) await this.releaseLease();
       await this.d.written(s.workshopId);
-      return { ok: true, value: { filename: s.filename, report: s.report, error: null } };
+      return { ok: true, value: { filename: s.filename, report, token, error: null } };
     } catch (e) { return fail(e, 'The check-ins could not be imported.'); }
   }
 
   /** The sheet closed: nothing is kept, and a register opened for it is stopped. */
   async close(): Promise<void> {
+    this.recoveryRequest = null;
     this.state = null;
     this.gen += 1;
     await this.releaseLease();

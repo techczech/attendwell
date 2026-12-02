@@ -154,11 +154,12 @@ describe('recovery files (fake runtime)', () => {
     if (!p.ok) throw new Error(p.error);
     expect(recoveryLine(p.value.report!)).toBe('2 check-ins to record · 0 already recorded · 0 will need review.');
     expect(r.sess.view().roster!.participants.every((x) => !x.present)).toBe(true);
-    const done = await r.names.importRecovery();
+    const done = await r.names.importRecovery(r.w.id, p.value.token);
     expect(done.ok && recoveryLine(done.value.report!)).toBe('2 check-ins recorded · 0 were already recorded · 0 need review.');
     expect(r.sess.view().roster!.participants.every((x) => x.present)).toBe(true);
-    await r.names.openRecovery(r.w.id, file);
-    const again = await r.names.importRecovery();
+    const reopened = await r.names.openRecovery(r.w.id, file);
+    if (!reopened.ok) throw new Error(reopened.error);
+    const again = await r.names.importRecovery(r.w.id, reopened.value.token);
     expect(again.ok && again.value.report!.counts).toEqual({ recorded: 0, already: 2, review: 0, refused: 0 });
   });
   test('a file that is not a recovery file is refused before the register is asked', async () => {
@@ -250,10 +251,12 @@ describe('against the real register handler', () => {
     const file = join(r.dir, 'door.attendance-recovery.json');
     writeFileSync(file, JSON.stringify({ format: 'attendance-recovery', version: 1, eventId: snap.eventId, eventCode: snap.eventCode, deviceId, exportedAt: new Date(r.s.clock.t).toISOString(), operations: [op, op] }));
     const p = await r.names.openRecovery(r.w.id, file);
-    expect(p.ok && p.value.report).toMatchObject({ deviceLabel: 'Door iPad', counts: { recorded: 1, already: 1 } });
-    await r.names.importRecovery();
-    await r.names.openRecovery(r.w.id, file);
-    const again = await r.names.importRecovery();
+    if (!p.ok) throw new Error(p.error);
+    expect(p.value.report).toMatchObject({ deviceLabel: 'Door iPad', counts: { recorded: 1, already: 1 } });
+    await r.names.importRecovery(r.w.id, p.value.token);
+    const reopened = await r.names.openRecovery(r.w.id, file);
+    if (!reopened.ok) throw new Error(reopened.error);
+    const again = await r.names.importRecovery(r.w.id, reopened.value.token);
     expect(again.ok && again.value.report!.counts).toEqual({ recorded: 0, already: 2, review: 0, refused: 0 });
     expect(r.s.store.list().participants.filter((x) => x.present)).toHaveLength(1);
     const { displayName: _, ...wire } = op;

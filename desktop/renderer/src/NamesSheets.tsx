@@ -233,14 +233,17 @@ export function ImportNamesSheet({ initial, onMap, onUpdateBookings, onAdd, onCl
 }
 
 /** Import iPad recovery file: drop or choose the file, see what it would record, record it; the same file twice records nothing new. */
-export function RecoverySheet({ onChoose, onDropPath, onImport, onClose, pathForFile }: { onChoose(): Answer; onDropPath(path: string): Answer; onImport(): Answer; onClose(): void; pathForFile(f: File): string }): JSX.Element {
+export function RecoverySheet({ onChoose, onDropPath, onImport, onClose, pathForFile }: { onChoose(): Answer; onDropPath(path: string): Answer; onImport(token: string): Answer; onClose(): void; pathForFile(f: File): string }): JSX.Element {
   const [view, setView] = useState<RecoverySheetView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [over, setOver] = useState(false);
+  const seq = useRef(0);
   const take = async (p: Answer): Promise<void> => {
+    const n = ++seq.current;
     setBusy(true);
     const r = await p;
+    if (n !== seq.current) return;
     setBusy(false);
     if (!r.ok) { setError(r.error); return; }
     const v = asRecovery(r);
@@ -254,7 +257,7 @@ export function RecoverySheet({ onChoose, onDropPath, onImport, onClose, pathFor
       foot={done ? <button type="button" className="btn primary" onClick={onClose}>Done</button> : (
         <>
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
-          <button type="button" className="btn primary" disabled={busy || !report || report.counts.recorded + report.counts.review === 0} onClick={() => void take(onImport())}>Import check-ins</button>
+          <button type="button" className="btn primary" disabled={busy || !report || report.counts.recorded + report.counts.review === 0} onClick={() => { if (view) void take(onImport(view.token)); }}>Import check-ins</button>
         </>
       )}>
       <div className={`dropzone ${over ? 'over' : ''}`} onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}

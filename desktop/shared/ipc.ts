@@ -74,7 +74,7 @@ export type SessionAction =
   | { kind: 'names-update-bookings'; on: boolean }
   | { kind: 'recovery-choose-file' }
   | { kind: 'recovery-file'; path: string }
-  | { kind: 'recovery-import' }
+  | { kind: 'recovery-import'; token: string }
   | { kind: 'recovery-close' };
 
 /** What the names and recovery actions answer: the sheet to show, or null when the file chooser was cancelled. */
@@ -125,8 +125,8 @@ export function parseSessionAction(v: unknown): SessionAction {
     }
     case 'names-update-bookings': if (typeof o.on !== 'boolean') throw new Error('Bad argument'); return { kind: 'names-update-bookings', on: o.on };
     case 'recovery-file': return { kind: 'recovery-file', path: text(o.path, 4096, 1) };
-    case 'names-add': if (typeof o.token !== 'string' || !/^[0-9a-f]{64}$/.test(o.token)) throw new Error('Bad argument'); return { kind: 'names-add', token: o.token };
-    case 'names-choose-file': case 'names-close': case 'recovery-choose-file': case 'recovery-import': case 'recovery-close': return { kind: o.kind };
+    case 'names-add': case 'recovery-import': if (typeof o.token !== 'string' || !/^[0-9a-f]{64}$/.test(o.token)) throw new Error('Bad argument'); return { kind: o.kind, token: o.token };
+    case 'names-choose-file': case 'names-close': case 'recovery-choose-file': case 'recovery-close': return { kind: o.kind };
     default: throw new Error('Bad argument');
   }
 }
