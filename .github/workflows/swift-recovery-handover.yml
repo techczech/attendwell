@@ -1,0 +1,25 @@
+name: AttendWell Swift recovery handover
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/swift-recovery-handover.yml
+      - ipad/WorkshopCheckInCore/**
+      - server/**
+      - tests/device-helpers.ts
+      - tests/fixtures-attendance.ts
+      - tests/swift-recovery-handover.test.ts
+
+permissions:
+  contents: read
+
+jobs:
+  swift-recovery:
+    runs-on: macos-15-intel
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+      - run: bun test tests/swift-recovery-handover.test.ts
