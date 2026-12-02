@@ -2,7 +2,7 @@ import {Database} from 'bun:sqlite';
 import {randomUUID,randomBytes,createHmac} from 'node:crypto';
 import {isEligible,eligibleSql} from './eligibility-attendance';
 import {exampleWorkshop,MANUAL_SOURCE_STATUS,type Booking,type WorkshopConfig} from './workshop-config';
-import {planNames,MAX_LIST_ROWS,PLAN_CHANGED,type AddedLists,type NameListRecord,type NameRow,type NamesPlan} from './names-list';
+import {planNames,MAX_LIST_ROWS,MAX_REGISTER,PLAN_CHANGED,type AddedLists,type NameListRecord,type NameRow,type NamesPlan} from './names-list';
 export type {Booking} from './workshop-config';
 export type ImportedPerson={id:string;name:string;email:string;booking:Booking;sourceStatus:string};
 export type RosterImport={sessionId:string;date:string;source:{filename:string;sha256:string;exportedAt:string};participants:ImportedPerson[]};
@@ -18,7 +18,7 @@ export function validateRoster(input:unknown,workshop:WorkshopConfig=exampleWork
  const r=input as RosterImport;
  if(!r||r.sessionId!==workshop.sessionId||r.date!==workshop.date)throw new InputError(`This export does not match the configured workshop (session ${workshop.sessionId} on ${workshop.date}).`);
  if(!r.source||!text(r.source.filename,250)||!r.source.filename||!/^[a-f0-9]{64}$/.test(r.source.sha256)||!Number.isFinite(Date.parse(r.source.exportedAt)))throw new InputError('Export source, timestamp and checksum are required.');
- if(!Array.isArray(r.participants)||!r.participants.length||r.participants.length>500)throw new InputError('Import between 1 and 500 booking records.');
+ if(!Array.isArray(r.participants)||!r.participants.length||r.participants.length>MAX_REGISTER)throw new InputError(`Import between 1 and ${MAX_REGISTER} booking records.`);
  const ids=new Set<string>();
  for(const p of r.participants){
   if(!p||!text(p.id,100)||!p.id||!text(p.name,200)||!p.name.trim()||!text(p.email,254)||!Object.hasOwn(workshop.sourceStatuses,p.sourceStatus)||workshop.sourceStatuses[p.sourceStatus]!==p.booking)throw new InputError('A booking record has invalid fields or a source status the workshop configuration does not map.');
@@ -162,7 +162,7 @@ export class AttendanceStore {
   if(email&&!emailOK(email))throw new InputError('Check the email address, or leave it blank.');
   this.db.transaction(()=>{
    if(this.list().participants.some(person=>participantNameKey(person.name)===participantNameKey(name)))throw new InputError('That name is already in the register. Check the existing record first.',409);
-   if(this.list().participants.length>=500)throw new InputError('The register is full.');
+   if(this.list().participants.length>=MAX_REGISTER)throw new InputError('The register is full.');
    const id='manual-'+randomUUID();
    this.db.query("INSERT INTO people(id,name,email,booking,sourceStatus) VALUES(?,?,?,'confirmed',?)").run(id,name,email,MANUAL_SOURCE_STATUS);
    this.audit(actor,'add-participant',id);
@@ -180,6 +180,9 @@ export class AttendanceStore {
   this.db.transaction(()=>{
    // Inactive rows remain recoverable; attendance is never inferred or erased by import.
    const before=this.db.query('SELECT * FROM people').all() as Person[];const seen=new Set(r.participants.map(p=>p.id));
+   const retained=before.filter(p=>p.active&&p.sourceStatus===MANUAL_SOURCE_STATUS&&!seen.has(p.id)).length;
+   const total=r.participants.length+retained;
+   if(total>MAX_REGISTER)throw new InputError(`The register holds up to ${MAX_REGISTER} people; with this list it would hold ${total}.`,409);
    for(const old of before)if(!seen.has(old.id)&&old.active&&old.sourceStatus!==MANUAL_SOURCE_STATUS)this.db.query('UPDATE people SET active=0,version=version+1 WHERE id=?').run(old.id);
    const insert=this.db.query('INSERT INTO people(id,name,email,booking,sourceStatus) VALUES(?,?,?,?,?)');
    // A booking status transition revokes organiser admission; an unchanged waiting-list row keeps it.
@@ -218,7 +221,7 @@ export class AttendanceStore {
    const plan=planNames({existing,addedLists:keys,rows:v.rows,workshopDate:this.workshop.date,statuses:this.workshop.sourceStatuses,updateBookings:v.updateBookings});
    if(dryRun)return {plan,written:false};
    if(plan.alreadyAdded&&!plan.counts.updated)throw new InputError('This list was already added. Nothing was changed.',409);
-   if(plan.full)throw new InputError(`The register holds up to 500 people; with this list it would hold ${plan.total}.`,409);
+   if(plan.full)throw new InputError(`The register holds up to ${MAX_REGISTER} people; with this list it would hold ${plan.total}.`,409);
    if(!plan.counts.added&&!plan.counts.updated)return {plan,written:false};
    // The write does only what the approved preview showed: the same additions and the same booking transitions.
    if(v.planKey===null)throw new InputError('Preview the list before applying it.',409);
