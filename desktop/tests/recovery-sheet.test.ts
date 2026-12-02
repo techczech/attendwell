@@ -143,3 +143,55 @@ test('recovery commit counts a check-in uploaded live after preview as already r
   expect(after.audit.filter((row) => row.verb === 'check-in').map((row) => row.participantId)).toEqual(['a', 'b']);
   expect(after.unmatched).toEqual([]);
 });
+
+test('recovery commit holds a booking cancelled after preview and records the unchanged booking', async () => {
+  const r = await recoveryRig();
+  const bea = r.operation('Bea Example');
+  const alex = r.operation('Alex Example');
+  writeFileSync(r.filePath, JSON.stringify(r.file([bea, alex])));
+
+  const before = readRegister(r.path);
+  const preview = report(await r.names.openRecovery(r.workshop.id, r.filePath));
+  expect(preview.counts).toEqual({ recorded: 2, already: 0, review: 0, refused: 0 });
+  expect(readRegister(r.path)).toEqual(before);
+
+  // A newer booking export cancels Bea's existing, still absent booking.
+  const cancellation = {
+    source: { kind: 'file' as const, filename: 'newer-fixture.csv', sha256: 'b'.repeat(64) },
+    updateBookings: true,
+    rows: [{ row: 2, name: bea.displayName, email: 'bea@example.org', status: 'Cancelled' }],
+  };
+  const plan = (await r.client.addNames(cancellation, true)).plan;
+  expect((await r.client.addNames({ ...cancellation, planKey: plan.planKey }, false)).written).toBe(true);
+  const revised = readRegister(r.path);
+  expect(revised.people).toEqual(before.people.map((p) => p.id === 'b'
+    ? { ...p, booking: 'cancelled', version: p.version + 1 }
+    : p));
+  expect(revised.operations).toEqual([]);
+
+  const held = { opId: bea.opId, name: bea.displayName, outcome: 'review', reason: 'not_on_form', registerReason: 'not-eligible' };
+  const imported = report(await r.names.importRecovery());
+  expect(imported.written).toBe(true);
+  expect(imported.counts).toEqual({ recorded: 1, already: 0, review: 1, refused: 0 });
+  expect(imported.rows).toEqual([held, { opId: alex.opId, name: alex.displayName, outcome: 'recorded' }]);
+
+  const committed = readRegister(r.path);
+  expect(committed.operations).toEqual([
+    { opId: bea.opId, kind: 'device-check-in', participantId: 'b', outcome: 'conflict', reason: 'not-eligible' },
+    { opId: alex.opId, kind: 'device-check-in', participantId: 'a', outcome: 'applied', reason: null },
+  ]);
+  expect(committed.people.filter((p) => p.present).map((p) => p.id)).toEqual(['a']);
+  expect(committed.unmatched).toEqual([]);
+  const roster = await r.client.roster();
+  expect(roster.conflicts).toMatchObject([{ participantId: 'b', reason: 'not-eligible', count: 1 }]);
+
+  report(await r.names.openRecovery(r.workshop.id, r.filePath));
+  const replay = report(await r.names.importRecovery());
+  expect(replay.counts).toEqual({ recorded: 0, already: 1, review: 1, refused: 0 });
+  expect(replay.rows).toEqual([held, { opId: alex.opId, name: alex.displayName, outcome: 'already' }]);
+  expect((await r.client.roster()).conflicts).toEqual(roster.conflicts);
+  const repeated = readRegister(r.path);
+  expect(repeated.operations).toEqual(committed.operations);
+  expect(repeated.people).toEqual(committed.people);
+  expect(repeated.audit.filter((row) => row.verb === 'check-in').map((row) => row.participantId)).toEqual(['a']);
+});
