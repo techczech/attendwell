@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { _electron } from 'playwright-core';
 import { createHandler, type Config } from '../../server/http-attendance.ts';
 import { AttendanceStore } from '../../server/store-attendance.ts';
 import { hashOf, newCredential } from '../../tests/device-helpers.ts';
@@ -13,6 +14,7 @@ import { NamesService, readRegularFile, type NamesServiceDeps } from '../main/na
 import { createHttpOrganiser } from '../main/organiser-client.ts';
 import type { Result } from '../shared/ipc.ts';
 import type { RecoverySheetView } from '../shared/names-model.ts';
+import type { RecoveryAction } from './fixtures/recovery-sheet-renderer.tsx';
 
 const closeAfterTest: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -109,6 +111,86 @@ function report(result: Result<RecoverySheetView>) {
   if (!report) throw new Error('Recovery sheet returned no report');
   return report;
 }
+
+async function mountRecovery(
+  registerPath: string,
+  act: (action: RecoveryAction, value?: string) => Promise<Result<RecoverySheetView | null>>,
+) {
+  const fixtures = join(import.meta.dir, 'fixtures');
+  const bundle = await Bun.build({
+    entrypoints: [join(fixtures, 'recovery-sheet-renderer.tsx')],
+    target: 'browser',
+    format: 'iife',
+  });
+  const profile = join(dirname(registerPath), 'electron');
+  mkdirSync(profile);
+  const app = await _electron.launch({
+    args: [join(fixtures, 'recovery-sheet-window.cjs'), profile, '--use-mock-keychain'],
+    timeout: 15_000,
+  });
+  closeAfterTest.push(() => app.close());
+  const page = await app.firstWindow({ timeout: 5_000 });
+  page.setDefaultTimeout(5_000);
+  expect(await app.evaluate(({ BrowserWindow }) =>
+    BrowserWindow.getAllWindows().map((window) => window.isVisible()))).toEqual([false]);
+  await page.exposeFunction('recoveryAction', act);
+  await page.addScriptTag({ content: await bundle.outputs[0]!.text() });
+  const dialog = page.getByRole('dialog', { name: 'Import iPad recovery file' });
+  return {
+    dialog,
+    preview: dialog.getByRole('status'),
+    alert: dialog.getByRole('alert'),
+    choose: dialog.getByRole('button', { name: 'Choose file' }),
+    importButton: dialog.getByRole('button', { name: 'Import check-ins' }),
+  };
+}
+
+test('a failed replacement on the mounted sheet leaves the first preview importable', async () => {
+  const r = await recoveryRig();
+  const alex = r.operation('Alex Example');
+  const badFile = join(dirname(r.filePath), 'broken.attendance-recovery.json');
+  writeFileSync(r.filePath, JSON.stringify(r.file([alex])));
+  writeFileSync(badFile, '{');
+  const before = readRegister(r.path);
+
+  let chosen = r.filePath;
+  let firstToken: string | undefined;
+  const seenTokens: string[] = [];
+  const ui = await mountRecovery(r.path, async (action, token) => {
+    if (action === 'choose') {
+      const preview = await r.names.openRecovery(r.workshop.id, chosen);
+      if (preview.ok) firstToken ??= preview.value.token;
+      return preview;
+    }
+    if (action === 'import' && token) {
+      seenTokens.push(token);
+      return r.names.importRecovery(r.workshop.id, token);
+    }
+    throw new Error('Unexpected recovery action: ' + action);
+  });
+  await ui.choose.click();
+  await ui.preview.getByText(basename(r.filePath), { exact: true }).waitFor();
+  expect(await ui.importButton.isEnabled()).toBe(true);
+
+  chosen = badFile;
+  await ui.choose.click();
+  await ui.alert.getByText('This is not an iPad recovery file.', { exact: true }).waitFor();
+  await ui.preview.getByText(basename(r.filePath), { exact: true }).waitFor();
+  expect(await ui.importButton.isEnabled()).toBe(true);
+  expect(firstToken).toBeDefined();
+  expect(readRegister(r.path)).toEqual(before);
+
+  await ui.importButton.click();
+  await ui.dialog.getByRole('button', { name: 'Done', exact: true }).waitFor();
+  expect(seenTokens).toEqual([firstToken!]);
+  const after = readRegister(r.path);
+  expect(after.people.filter((p) => p.present).map((p) => p.id)).toEqual(['a']);
+  expect(after.operations).toEqual([
+    { opId: alex.opId, kind: 'device-check-in', participantId: 'a', outcome: 'applied', reason: null },
+  ]);
+  expect(after.audit.filter((row) => row.verb === 'check-in').map((row) => row.participantId)).toEqual(['a']);
+  expect(after.unmatched).toEqual([]);
+}, 30_000);
 
 test('recovery commit counts a check-in uploaded live after preview as already recorded', async () => {
   const r = await recoveryRig();
