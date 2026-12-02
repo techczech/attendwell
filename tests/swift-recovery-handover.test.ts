@@ -61,6 +61,21 @@ async function importRecovery(host: ReturnType<typeof setup>, bytes: Uint8Array,
   return { status: response.status, body: await response.json() };
 }
 
+function assertRecordedPreview(preview: Awaited<ReturnType<typeof importRecovery>>, opId: string) {
+  const outcome = preview.body.rows?.[0]?.outcome;
+  if (preview.status !== 200 || outcome !== "recorded") {
+    throw new Error(`Organiser preview did not recognise the Swift operation (HTTP ${preview.status}, ${outcome ?? "no outcome"}).`);
+  }
+  expect(preview).toMatchObject({
+    status: 200,
+    body: {
+      written: false,
+      counts: { recorded: 1, already: 0, review: 0, refused: 0 },
+      rows: [{ opId, name: "Alex Example", outcome: "recorded" }],
+    },
+  });
+}
+
 function registerState(db: Database) {
   return {
     checkIns: db.query("SELECT * FROM audit WHERE verb = 'check-in' ORDER BY id").all(),
@@ -97,15 +112,20 @@ macTest("Swift recovery bytes preview, commit and replay against the original re
     const initial = registerState(readback);
     const initialVersion = databaseVersion(readback);
 
-    const preview = await importRecovery(host, bytes, true);
-    expect(preview).toMatchObject({
-      status: 200,
-      body: {
-        written: false,
-        counts: { recorded: 1, already: 0, review: 0, refused: 0 },
-        rows: [{ opId: operation.opId, name: "Alex Example", outcome: "recorded" }],
-      },
+    assertRecordedPreview(await importRecovery(host, bytes, true), operation.opId);
+    expect(registerState(readback)).toEqual(initial);
+    expect(databaseVersion(readback)).toEqual(initialVersion);
+
+    const misnamed = Buffer.from(bytes.toString("utf8").replace('"baseRevision"', '"base_revision"'));
+    expect(misnamed).not.toEqual(bytes);
+    const rejectedPreview = await importRecovery(host, misnamed, true);
+    expect(rejectedPreview.body).toMatchObject({
+      written: false,
+      counts: { recorded: 0, already: 0, review: 0, refused: 1 },
+      rows: [{ opId: operation.opId, outcome: "refused", reason: "invalid" }],
     });
+    expect(() => assertRecordedPreview(rejectedPreview, operation.opId))
+      .toThrow("Organiser preview did not recognise the Swift operation (HTTP 200, refused).");
     expect(registerState(readback)).toEqual(initial);
     expect(databaseVersion(readback)).toEqual(initialVersion);
 
@@ -137,6 +157,7 @@ macTest("Swift recovery bytes preview, commit and replay against the original re
         rows: [{ opId: operation.opId, name: "Alex Example", outcome: "recorded" }],
       },
     });
+    console.info("Organiser import: dry-run rolled back, misnamed field refused, other event refused, one commit.");
     const committed = registerState(readback);
     expect(committed).toMatchObject({
       checkIns: [{ participantId: "a", verb: "check-in", deviceId }],
@@ -160,6 +181,7 @@ macTest("Swift recovery bytes preview, commit and replay against the original re
     expect(live.body.results).toEqual([{ opId: operation.opId, outcome: "already_applied" }]);
     expect(registerState(readback)).toEqual(committed);
     expect(await readFile(join(root, "swift.attendance-recovery.json"))).toEqual(bytes);
+    console.info("SQLite readback: one check-in and operation, same opId on replay and live delivery.");
   } finally {
     readback.close();
     host.store.db.close();
