@@ -373,7 +373,7 @@ async function start(): Promise<void> {
       case 'names-map': return names.remap(a.mapping);
       case 'names-update-bookings': return names.setUpdateBookings(a.on);
       case 'names-add': return names.add(a.token);
-      case 'recovery-import': return names.importRecovery();
+      case 'recovery-import': return names.importRecovery(sess.view().workshopId, a.token);
       case 'names-close': case 'recovery-close': await names.close(); return { ok: true, value: null };
       case 'quit': {
         if (a.endFirst) { const r = await sess.end(); if (!r.ok) return r; }

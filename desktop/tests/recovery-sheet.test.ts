@@ -99,10 +99,15 @@ function readRegister(path: string) {
   } finally { db.close(); }
 }
 
-function report(result: Result<RecoverySheetView>) {
+function sheet(result: Result<RecoverySheetView>) {
   if (!result.ok) throw new Error(result.error);
-  if (!result.value.report) throw new Error('Recovery sheet returned no report');
-  return result.value.report;
+  return result.value;
+}
+
+function report(result: Result<RecoverySheetView>) {
+  const { report } = sheet(result);
+  if (!report) throw new Error('Recovery sheet returned no report');
+  return report;
 }
 
 test('recovery commit counts a check-in uploaded live after preview as already recorded', async () => {
@@ -112,7 +117,8 @@ test('recovery commit counts a check-in uploaded live after preview as already r
   writeFileSync(r.filePath, JSON.stringify(r.file([alex, bea])));
 
   const before = readRegister(r.path);
-  const preview = report(await r.names.openRecovery(r.workshop.id, r.filePath));
+  const opened = await r.names.openRecovery(r.workshop.id, r.filePath);
+  const preview = report(opened);
   expect(preview.written).toBe(false);
   expect(preview.counts).toEqual({ recorded: 2, already: 0, review: 0, refused: 0 });
   expect(readRegister(r.path)).toEqual(before);
@@ -122,7 +128,7 @@ test('recovery commit counts a check-in uploaded live after preview as already r
   expect(await live.json()).toMatchObject({ results: [{ opId: alex.opId, outcome: 'applied' }] });
   expect(readRegister(r.path).people.filter((p) => p.present).map((p) => p.id)).toEqual(['a']);
 
-  const imported = report(await r.names.importRecovery());
+  const imported = report(await r.names.importRecovery(r.workshop.id, sheet(opened).token));
   expect(imported.written).toBe(true);
   expect(imported.counts).toEqual({ recorded: 1, already: 1, review: 0, refused: 0 });
   expect(imported.rows).toEqual([
@@ -130,8 +136,8 @@ test('recovery commit counts a check-in uploaded live after preview as already r
     { opId: bea.opId, name: bea.displayName, outcome: 'recorded' },
   ]);
 
-  report(await r.names.openRecovery(r.workshop.id, r.filePath));
-  const replay = report(await r.names.importRecovery());
+  const reopened = sheet(await r.names.openRecovery(r.workshop.id, r.filePath));
+  const replay = report(await r.names.importRecovery(r.workshop.id, reopened.token));
   expect(replay.counts).toEqual({ recorded: 0, already: 2, review: 0, refused: 0 });
   expect(replay.rows).toEqual(imported.rows.map((row) => ({ ...row, outcome: 'already' })));
   const after = readRegister(r.path);
@@ -151,7 +157,8 @@ test('recovery commit holds a booking cancelled after preview and records the un
   writeFileSync(r.filePath, JSON.stringify(r.file([bea, alex])));
 
   const before = readRegister(r.path);
-  const preview = report(await r.names.openRecovery(r.workshop.id, r.filePath));
+  const opened = await r.names.openRecovery(r.workshop.id, r.filePath);
+  const preview = report(opened);
   expect(preview.counts).toEqual({ recorded: 2, already: 0, review: 0, refused: 0 });
   expect(readRegister(r.path)).toEqual(before);
 
@@ -170,7 +177,7 @@ test('recovery commit holds a booking cancelled after preview and records the un
   expect(revised.operations).toEqual([]);
 
   const held = { opId: bea.opId, name: bea.displayName, outcome: 'review', reason: 'not_on_form', registerReason: 'not-eligible' } as const;
-  const imported = report(await r.names.importRecovery());
+  const imported = report(await r.names.importRecovery(r.workshop.id, sheet(opened).token));
   expect(imported.written).toBe(true);
   expect(imported.counts).toEqual({ recorded: 1, already: 0, review: 1, refused: 0 });
   expect(imported.rows).toEqual([held, { opId: alex.opId, name: alex.displayName, outcome: 'recorded' }]);
@@ -185,8 +192,8 @@ test('recovery commit holds a booking cancelled after preview and records the un
   const roster = await r.client.roster();
   expect(roster.conflicts).toMatchObject([{ participantId: 'b', reason: 'not-eligible', count: 1 }]);
 
-  report(await r.names.openRecovery(r.workshop.id, r.filePath));
-  const replay = report(await r.names.importRecovery());
+  const reopened = sheet(await r.names.openRecovery(r.workshop.id, r.filePath));
+  const replay = report(await r.names.importRecovery(r.workshop.id, reopened.token));
   expect(replay.counts).toEqual({ recorded: 0, already: 1, review: 1, refused: 0 });
   expect(replay.rows).toEqual([held, { opId: alex.opId, name: alex.displayName, outcome: 'already' }]);
   expect((await r.client.roster()).conflicts).toEqual(roster.conflicts);
@@ -201,13 +208,14 @@ test('recovery commit uses the selected file contents even after another file re
   const checked = r.operation('Alex Example');
   const replacement = r.operation('Bea Example');
   writeFileSync(r.filePath, JSON.stringify(r.file([checked])));
-  const preview = report(await r.names.openRecovery(r.workshop.id, r.filePath));
+  const opened = await r.names.openRecovery(r.workshop.id, r.filePath);
+  const preview = report(opened);
   expect(preview.rows).toEqual([{ opId: checked.opId, name: checked.displayName, outcome: 'recorded' }]);
 
   renameSync(r.filePath, r.filePath + '.checked');
   writeFileSync(r.filePath, JSON.stringify(r.file([replacement])));
 
-  const imported = report(await r.names.importRecovery());
+  const imported = report(await r.names.importRecovery(r.workshop.id, sheet(opened).token));
   expect(imported.written).toBe(true);
   expect(imported.rows).toEqual(preview.rows);
   expect(imported.counts).toEqual({ recorded: 1, already: 0, review: 0, refused: 0 });
@@ -233,6 +241,28 @@ test('a direct recovery import into a different event refuses the whole file wit
   expect(readRegister(other.path)).toEqual(before);
 });
 
+test('a recovery import accepts only the latest shown file for the open workshop', async () => {
+  const r = await recoveryRig();
+  const alex = r.operation('Alex Example');
+  const bea = r.operation('Bea Example');
+  writeFileSync(r.filePath, JSON.stringify(r.file([alex])));
+  const first = await r.names.openRecovery(r.workshop.id, r.filePath);
+  if (!first.ok) throw new Error(first.error);
+  writeFileSync(r.filePath, JSON.stringify(r.file([bea])));
+  const current = await r.names.openRecovery(r.workshop.id, r.filePath);
+  if (!current.ok) throw new Error(current.error);
+
+  const before = readRegister(r.path);
+  expect(await r.names.importRecovery(r.workshop.id, first.value.token)).toMatchObject({ ok: false });
+  expect(await r.names.importRecovery('other-workshop', current.value.token)).toMatchObject({ ok: false });
+  writeFileSync(r.filePath, JSON.stringify({ ...r.file([alex]), eventId: 'evt_other' }));
+  expect(await r.names.openRecovery(r.workshop.id, r.filePath)).toMatchObject({ ok: false, error: expect.stringContaining('another workshop') });
+  expect(readRegister(r.path)).toEqual(before);
+  expect(report(await r.names.importRecovery(r.workshop.id, current.value.token)).rows).toEqual([
+    { opId: bea.opId, name: bea.displayName, outcome: 'recorded' },
+  ]);
+});
+
 test('a late read from a closed recovery sheet cannot replace the new sheet’s preview', async () => {
   let releaseOldRead!: () => void;
   const oldRead = new Promise<void>((resolve) => { releaseOldRead = resolve; });
@@ -250,10 +280,10 @@ test('a late read from a closed recovery sheet cannot replace the new sheet’s 
   const abandoned = r.names.openRecovery(r.workshop.id, oldPath);
   await r.names.close();
   const current = await r.names.openRecovery(r.workshop.id, r.filePath).finally(releaseOldRead);
-  await abandoned;
+  expect(await abandoned).toMatchObject({ ok: false });
   expect(report(current).rows.map((row) => row.opId)).toEqual([currentOperation.opId]);
 
-  const imported = report(await r.names.importRecovery());
+  const imported = report(await r.names.importRecovery(r.workshop.id, sheet(current).token));
   const state = readRegister(r.path);
   expect({
     reported: imported.rows.map((row) => row.name),

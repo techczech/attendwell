@@ -32,7 +32,7 @@ describe('session actions', () => {
     bad({ kind: 'copy', what: 'clipboard text from the page' }); bad({ kind: 'pair-open', targetDeviceId: 'a b' }); bad({ kind: 'show', workshopId: 5 });
   });
   test('the names and recovery actions carry checked fields', () => {
-    for (const kind of ['names-choose-file', 'names-close', 'recovery-choose-file', 'recovery-import', 'recovery-close'] as const) expect(ok({ kind, path: '/etc/passwd' })).toEqual({ kind });
+    for (const kind of ['names-choose-file', 'names-close', 'recovery-choose-file', 'recovery-close'] as const) expect(ok({ kind, path: '/etc/passwd' })).toEqual({ kind });
     expect(ok({ kind: 'names-paste', text: 'Aisha Rahman, a@example.ac.uk' })).toEqual({ kind: 'names-paste', text: 'Aisha Rahman, a@example.ac.uk' });
     expect(ok({ kind: 'names-map', mapping: { header: true, name: 0, email: 1, extra: 3 } })).toEqual({ kind: 'names-map', mapping: { header: true, name: 0, first: null, last: null, email: 1, status: null, date: null } });
     expect(ok({ kind: 'recovery-file', path: '/Users/x/Door iPad.attendance-recovery.json' })).toEqual({ kind: 'recovery-file', path: '/Users/x/Door iPad.attendance-recovery.json' });
@@ -40,6 +40,8 @@ describe('session actions', () => {
     bad({ kind: 'names-map', mapping: { name: -1 } }); bad({ kind: 'names-map', mapping: { email: '1' } }); bad({ kind: 'names-map', mapping: { date: 100 } });
     expect(ok({ kind: 'names-add', token: 'a'.repeat(64) })).toEqual({ kind: 'names-add', token: 'a'.repeat(64) });
     bad({ kind: 'names-add' }); bad({ kind: 'names-add', token: 'A'.repeat(64) }); bad({ kind: 'names-add', token: 'a'.repeat(65) });
+    expect(ok({ kind: 'recovery-import', token: 'b'.repeat(64), path: 'ignored' })).toEqual({ kind: 'recovery-import', token: 'b'.repeat(64) });
+    bad({ kind: 'recovery-import' }); bad({ kind: 'recovery-import', token: 'wrong' });
     bad({ kind: 'recovery-file', path: '' }); bad({ kind: 'recovery-file', path: 'x'.repeat(4097) });
   });
 });

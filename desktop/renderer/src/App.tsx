@@ -371,7 +371,7 @@ export function App(): JSX.Element | null {
       ) : null}
       {overlay?.kind === 'recovery' ? (
         <RecoverySheet onChoose={() => api.sheetAct({ kind: 'recovery-choose-file' })} onDropPath={(path) => api.sheetAct({ kind: 'recovery-file', path })}
-          onImport={() => api.sheetAct({ kind: 'recovery-import' })} onClose={() => closeSheet('recovery-close')} pathForFile={(f) => api.pathForFile(f)} />
+          onImport={(token) => api.sheetAct({ kind: 'recovery-import', token })} onClose={() => closeSheet('recovery-close')} pathForFile={(f) => api.pathForFile(f)} />
       ) : null}
       {overlay?.kind === 'notes' ? <NotesSheet version={overlay.version} items={overlay.items} onClose={() => { setOverlay(null); void api.update({ kind: 'dismiss-whats-new' }); }} /> : null}
     </div>

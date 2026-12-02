@@ -50,6 +50,7 @@ export interface NamesSheetView {
 
 export interface RecoverySheetView {
   filename: string;
+  token: string;
   report: RecoveryReport | null;
   error: string | null;
 }
