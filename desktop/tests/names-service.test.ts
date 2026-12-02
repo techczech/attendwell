@@ -182,7 +182,7 @@ describe('against the real register handler', () => {
     const names = new NamesService({ port: rt, organiser: () => createHttpOrganiser(organiserOrigin, viaHandler), written: async () => undefined, ...(readFile ? { readFile } : {}) });
     return { s, w, names, dir };
   }
-  test('a late name-list read currently replaces the reopened sheet preview', async () => {
+  test('a late name-list read cannot replace the reopened sheet preview', async () => {
     const slow = Promise.withResolvers<Uint8Array>();
     const r = await realRig((path, max) => path.endsWith('old.csv') ? slow.promise : readRegularFile(path, max));
     try {
@@ -194,14 +194,11 @@ describe('against the real register handler', () => {
       expect(tok(current)).toMatch(/^[0-9a-f]{64}$/);
 
       slow.resolve(Buffer.from('Name,Email\nOld Example,old@example.org\n'));
-      const stale = await old;
-      expect(stale.ok && stale.value.plan?.rows[0]?.name).toBe('Old Example');
-      expect(await r.names.add(tok(current))).toMatchObject({ ok: false });
+      expect(await old).toEqual({ ok: false, error: 'The sheet was closed or changed. Try again.' });
       expect(r.s.store.list().participants).toHaveLength(6);
-
-      expect(await r.names.add(tok(stale))).toMatchObject({ ok: true, value: { written: true } });
-      expect(r.s.store.list().participants.map((p) => p.name)).toContain('Old Example');
-      expect(r.s.store.list().participants.map((p) => p.name)).not.toContain('Current Example');
+      expect(await r.names.add(tok(current))).toMatchObject({ ok: true, value: { written: true } });
+      expect(r.s.store.list().participants.map((p) => p.name)).toContain('Current Example');
+      expect(r.s.store.list().participants.map((p) => p.name)).not.toContain('Old Example');
     } finally {
       await r.names.close();
       r.s.store.close();
