@@ -173,15 +173,40 @@ describe('recovery files (fake runtime)', () => {
 });
 
 describe('against the real register handler', () => {
-  async function realRig() {
+  async function realRig(readFile?: ConstructorParameters<typeof NamesService>[0]["readFile"]) {
     const s = registerSetup();
     const viaHandler = (async (url: string, init?: RequestInit) => s.organiser(new Request(url, init))) as unknown as typeof fetch;
     const dir = temp();
     const rt = createFakeRuntime({ dataRoot: dir });
     const w = await rt.workshops.create({ title: 'Example Hands-On Workshop', date: '2030-01-15' });
-    const names = new NamesService({ port: rt, organiser: () => createHttpOrganiser(organiserOrigin, viaHandler), written: async () => undefined });
+    const names = new NamesService({ port: rt, organiser: () => createHttpOrganiser(organiserOrigin, viaHandler), written: async () => undefined, ...(readFile ? { readFile } : {}) });
     return { s, w, names, dir };
   }
+  test('a late name-list read currently replaces the reopened sheet preview', async () => {
+    const slow = Promise.withResolvers<Uint8Array>();
+    const r = await realRig((path, max) => path.endsWith('old.csv') ? slow.promise : readRegularFile(path, max));
+    try {
+      const old = r.names.openFile(r.w.id, join(r.dir, 'old.csv'));
+      await r.names.close();
+      const newFile = join(r.dir, 'current.csv');
+      writeFileSync(newFile, 'Name,Email\nCurrent Example,current@example.org\n');
+      const current = await r.names.openFile(r.w.id, newFile);
+      expect(tok(current)).toMatch(/^[0-9a-f]{64}$/);
+
+      slow.resolve(Buffer.from('Name,Email\nOld Example,old@example.org\n'));
+      const stale = await old;
+      expect(stale.ok && stale.value.plan?.rows[0]?.name).toBe('Old Example');
+      expect(await r.names.add(tok(current))).toMatchObject({ ok: false });
+      expect(r.s.store.list().participants).toHaveLength(6);
+
+      expect(await r.names.add(tok(stale))).toMatchObject({ ok: true, value: { written: true } });
+      expect(r.s.store.list().participants.map((p) => p.name)).toContain('Old Example');
+      expect(r.s.store.list().participants.map((p) => p.name)).not.toContain('Current Example');
+    } finally {
+      await r.names.close();
+      r.s.store.close();
+    }
+  });
   test('paste, preview, add, and the same list again: the register refuses a second add and nothing changes', async () => {
     const r = await realRig();
     const p = await r.names.pastePreview(r.w.id, 'Name, Email\nAlex Again, ALEX@example.org\nRowan Blake\nRowan Blake, rowan@example.org\n');
