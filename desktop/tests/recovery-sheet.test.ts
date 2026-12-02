@@ -169,7 +169,7 @@ test('recovery commit holds a booking cancelled after preview and records the un
     : p));
   expect(revised.operations).toEqual([]);
 
-  const held = { opId: bea.opId, name: bea.displayName, outcome: 'review', reason: 'not_on_form', registerReason: 'not-eligible' };
+  const held = { opId: bea.opId, name: bea.displayName, outcome: 'review', reason: 'not_on_form', registerReason: 'not-eligible' } as const;
   const imported = report(await r.names.importRecovery());
   expect(imported.written).toBe(true);
   expect(imported.counts).toEqual({ recorded: 1, already: 0, review: 1, refused: 0 });
