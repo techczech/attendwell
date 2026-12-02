@@ -270,10 +270,10 @@ export class NamesService {
   async importRecovery(workshopId: string | null, token: string): Promise<Result<RecoverySheetView>> {
     const s = this.state;
     if (s?.kind !== 'recovery') return { ok: false, error: 'Choose a recovery file first.' };
-    if (s.workshopId !== workshopId || s.token !== token) return { ok: false, error: SHEET_CHANGED };
+    if (s.workshopId !== workshopId || s.token !== token || this.recoveryRequest !== token) return { ok: false, error: SHEET_CHANGED };
     try {
       const c = await this.client(s.workshopId);
-      if (this.state !== s) return { ok: false, error: SHEET_CHANGED };
+      if (this.state !== s || this.recoveryRequest !== token) return { ok: false, error: SHEET_CHANGED };
       const report = await c.importRecovery(s.file, false);
       if (this.state === s && this.recoveryRequest === token) await this.releaseLease();
       await this.d.written(s.workshopId);
