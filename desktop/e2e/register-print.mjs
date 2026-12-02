@@ -170,6 +170,22 @@ const openPrintPalette = async (page) => {
 const printButtonIn = (page) => page.getByRole('button', { name: 'Print', exact: true });
 const noticeIn = (page) => page.locator('.statusbar .notice');
 
+async function registerState(page, id) {
+  const file = join(registers, id, 'register.json');
+  const screen = page.getByRole('region', { name: 'Register', exact: true });
+  return {
+    register: await page.evaluate(async () => {
+      const { roster, workshopId } = await window.attendwell.sessionView();
+      return { workshopId, participants: roster.participants, conflicts: roster.conflicts, recent: localStorage.getItem('aw.recent') };
+    }),
+    bytes: readFileSync(file),
+    mtime: statSync(file).mtimeMs,
+    selected: await screen.locator('.rrow[aria-selected=true]').getAttribute('data-person'),
+    filter: await screen.getByRole('button', { pressed: true }).textContent(),
+    query: await page.getByRole('textbox', { name: /search people/i }).inputValue(),
+  };
+}
+
 async function createFirstWorkshop(page, title) {
   await page.getByText('Set up AttendWell', { exact: true }).click();
   await page.getByText('Continue', { exact: true }).click();
@@ -385,10 +401,28 @@ try {
   await assertRows([['Cancel Cloud', 'Cancelled'], ['Pending Cloud', 'Not yet'], ['Walkin Cloud', 'Walk-in']]);
   await expectNativeAvailability(app, true);
 
+  await screen.getByRole('button', { name: 'Here', exact: true }).click();
+  await assertRows([['Walkin Cloud', 'Walk-in']]);
+  await screen.getByText('Walkin Cloud', { exact: true }).click();
+  const before = await registerState(page, workshop.id);
+  assert.equal(before.register.workshopId, workshop.id);
+  assert.equal(before.selected, 'manual-walkin');
+  assert.equal(before.filter, 'Here');
+  assert.equal(before.query, 'cloud');
+  await printButton.click();
+  await waitForCalls(page, 5);
+  const beforeSwitch = await calls(page);
+  assert.equal(beforeSwitch.length, 5);
+  assert.match(beforeSwitch.at(-1), /Session fictional-print.*Here.*search “cloud”.*Walkin Cloud/s);
+  assert.doesNotMatch(beforeSwitch.at(-1), /Cancel Cloud|Pending Cloud|Held Moon|Different Workshop/);
+  assert.deepEqual(await registerState(page, workshop.id), before, 'Stubbed print preserves register bytes, selection, filter and search');
+  console.log('PASS stubbed print preserves register bytes, mtime, selection, filter and search');
+
   // Hold a switch before the main process changes its session. The visible old register is still behind the picker.
   await app.evaluate(({ ipcMain }, targetId) => {
     const channel = 'attendwell:open-workshop';
     const handle = ipcMain._invokeHandlers.get(channel);
+    if (!handle) throw new Error('Missing open-workshop IPC handler');
     let started;
     globalThis.printSwitchStarted = new Promise((resolve) => { started = resolve; });
     ipcMain.removeHandler(channel);
@@ -399,24 +433,28 @@ try {
   }, secondWorkshop.id);
   await chooseWorkshop(secondWorkshop.title);
   await app.evaluate(() => globalThis.printSwitchStarted);
+  assert.equal(await print.locator('h1').textContent(), workshop.title);
+  assert.match(await print.textContent(), /Session fictional-print.*Walkin Cloud/s);
   const opening = notice.filter({ hasText: /^The register is still opening\.$/ });
   await search.blur();
   await page.keyboard.press('Meta+Alt+p');
+  assert.deepEqual(await calls(page), beforeSwitch, 'The shortcut cannot print the old workshop while a switch is pending');
   await opening.waitFor();
-  assert.equal((await calls(page)).length, 4, 'The shortcut cannot print the old workshop while a switch is pending');
   await opening.waitFor({ state: 'hidden' });
   await printButton.click();
+  assert.deepEqual(await calls(page), beforeSwitch, 'The button cannot print the old workshop while a switch is pending');
   await opening.waitFor();
-  assert.equal((await calls(page)).length, 4, 'The button cannot print the old workshop while a switch is pending');
   await app.evaluate(() => globalThis.finishPrintSwitch());
 
   await screen.getByText(secondPerson.name, { exact: true }).waitFor();
   await assertRows([[secondPerson.name, 'Not yet']]);
   await expectNativeAvailability(app, true);
   assert.deepEqual(await nativePrint(app, true), { enabled: true, accelerator: 'Cmd+Alt+P' });
-  await waitForCalls(page, 5);
-  const second = (await calls(page)).at(-1);
-  assert.match(second, /Fictional Ink Lab.*Different Workshop/s);
+  await waitForCalls(page, 6);
+  const afterSwitch = await calls(page);
+  assert.equal(afterSwitch.length, 6);
+  const second = afterSwitch.at(-1);
+  assert.match(second, /Fictional Ink Lab.*Session fictional-second.*Different Workshop/s);
   assert.doesNotMatch(second, /Fictional Paper Lab|Cancel Cloud|Walkin Cloud|Pending Cloud|Held Moon/);
   const rebound = await page.evaluate(() => window.attendwell.rebind('register.print', '⌘⌥⇧P'));
   assert.equal(rebound.ok, true, 'the print shortcut can be rebound');
@@ -426,7 +464,7 @@ try {
     await screen.getByText(longPeople[0].name, { exact: true }).waitFor();
     const closedPrint = screen.locator('.reg-banner.summary').getByRole('button', { name: 'Print', exact: true });
     await closedPrint.click();
-    await waitForCalls(page, 6);
+    await waitForCalls(page, 7);
     assert.match((await calls(page)).at(-1), /Fictional Pagination Lab.*Invented Paper Person 096/s);
     await app.evaluate((_electron, id) => {
       globalThis.__attendwellFake.register(id).devicesList.push({
@@ -450,22 +488,11 @@ try {
     const hereSummary = `96 of 98 shown · Here · Whole register: ${headline}`;
     assert.equal(await print.locator('.print-summary').textContent(), allSummary);
 
-    const registerFile = join(registers, longWorkshop.id, 'register.json');
-    const state = async () => ({
-      register: await page.evaluate(async () => {
-        const { roster, workshopId } = await window.attendwell.sessionView();
-        return { workshopId, participants: roster.participants, conflicts: roster.conflicts, recent: localStorage.getItem('aw.recent') };
-      }),
-      bytes: readFileSync(registerFile),
-      mtime: statSync(registerFile).mtimeMs,
-      selected: await screen.locator('[aria-selected=true]').getAttribute('data-person'),
-      filter: await screen.getByRole('button', { pressed: true }).textContent(),
-      query: await search.inputValue(),
-    });
+    const state = () => registerState(page, longWorkshop.id);
     const before = await state();
     assert.equal(before.selected, longPeople[0].id);
     await printButton.click();
-    await waitForCalls(page, 7);
+    await waitForCalls(page, 8);
     assert.deepEqual(await state(), before, 'Returning without printing leaves the live register and selection untouched');
 
     const saveDesktopPdf = async (name) => {
