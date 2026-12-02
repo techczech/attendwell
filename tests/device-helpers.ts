@@ -16,9 +16,9 @@ export function privacyViolations(value:unknown,path='$'):string[]{
  return typeof value==='string'&&/[^\s@]+@[^\s@]+\.[^\s@]+/.test(value)?[path]:[];
 }
 
-export function setup({open=true,participantLink=true,hostSecret}:{open?:boolean;participantLink?:boolean;hostSecret?:Buffer}={}){
+export function setup({open=true,participantLink=true,hostSecret,dbPath=':memory:'}:{open?:boolean;participantLink?:boolean;hostSecret?:Buffer;dbPath?:string}={}){
  const clock={t:Date.parse('2030-01-15T12:50:00Z')};const now=()=>clock.t;
- const store=new AttendanceStore(':memory:');store.import(fixture,'test');store.initParticipantWindow(60,now());if(!open)store.closeParticipantWindow('test',now());
+ const store=new AttendanceStore(dbPath);store.import(fixture,'test');store.initParticipantWindow(60,now());if(!open)store.closeParticipantWindow('test',now());
  const organiser=createHandler(store,{origin:organiserOrigin,users:{},localAdmin:true,participantOrigin:participantLink?participantOrigin:undefined,now,hostSecret},'/tmp/missing-assets');
  const participant=createHandler(store,{origin:participantOrigin,users:{},participantOnly:true,now,hostSecret},'/tmp/missing-assets');
  const org=async(method:string,path:string,data?:unknown)=>{
