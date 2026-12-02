@@ -94,31 +94,36 @@ async function printWebRegister(path) {
 
 const pdfText = (path) => execFileSync('pdftotext', ['-layout', path, '-'], { encoding: 'utf8' });
 
-const launch = (profile, args = []) => electron.launch({
+const launch = (profile, { args = [], seedNames = false } = {}) => electron.launch({
   args: [...args, root, '--use-mock-keychain'], cwd: root,
   env: {
     PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: home, CFFIXED_USER_HOME: home, ELECTRON_RUN_AS_NODE: '',
     ATTENDWELL_TEST: '1', ATTENDWELL_RUNTIME: 'fake', ATTENDWELL_USER_DATA: profile, ATTENDWELL_REGISTERS: registers,
+    ATTENDWELL_SEED_NAMES: seedNames ? '1' : '0',
   },
 });
 
 // Install this before the application entry point, so startup cannot win the race to invoke open.
-const gateScript = join(run, 'hold-open.cjs');
-function installOpenGate() {
+function installOpenGate(holdReply) {
   const { ipcMain } = require('electron');
   const register = ipcMain.handle;
   ipcMain.handle = function (channel, handle) {
     if (channel !== 'attendwell:open-workshop') return register.call(this, channel, handle);
     ipcMain.handle = register;
     return register.call(this, channel, async (event, id) => {
-      if (!globalThis.printOpenGate) {
-        await new Promise((release) => { globalThis.printOpenGate = { id, release }; });
-      }
-      return handle(event, id);
+      if (globalThis.printOpenGate) return handle(event, id);
+      const result = holdReply ? await handle(event, id) : undefined;
+      await new Promise((release) => { globalThis.printOpenGate = { id, release }; });
+      return holdReply ? result : handle(event, id);
     });
   };
 }
-writeFileSync(gateScript, `(${installOpenGate})();\n`);
+
+function launchWithOpenHeld(profile, { holdReply = false, seedNames = false } = {}) {
+  const gateScript = join(run, holdReply ? 'hold-open-reply.cjs' : 'hold-open-request.cjs');
+  writeFileSync(gateScript, `(${installOpenGate})(${holdReply});\n`);
+  return launch(profile, { args: ['-r', gateScript], seedNames });
+}
 
 async function waitForOpen(app) {
   const deadline = Date.now() + 6000;
@@ -156,6 +161,21 @@ const waitForCalls = (page, n) => page.waitForFunction((count) => window.printCa
 const assertHidden = async (app) => {
   assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => w.isVisible())), false);
 };
+const openPrintPalette = async (page) => {
+  await page.keyboard.press('Meta+Shift+P');
+  const palette = page.getByRole('dialog', { name: 'Command palette' });
+  await palette.getByRole('textbox').fill('Print the register');
+  return palette.getByRole('option', { name: /Print the register/ });
+};
+const printButtonIn = (page) => page.getByRole('button', { name: 'Print', exact: true });
+const noticeIn = (page) => page.locator('.statusbar .notice');
+
+async function createFirstWorkshop(page, title) {
+  await page.getByText('Set up AttendWell', { exact: true }).click();
+  await page.getByText('Continue', { exact: true }).click();
+  await page.locator('#wf-title').fill(title);
+  await page.getByRole('button', { name: 'Create workshop' }).click();
+}
 
 async function checkAutomaticReopen() {
   const profile = join(run, 'reopen-profile');
@@ -167,7 +187,7 @@ async function checkAutomaticReopen() {
     format: 'bridle-settings', version: 2, app: 'attendwell',
     settings: { 'general.openLastWorkshop': true }, keys: {}, changes: [],
   }));
-  const app = await launch(profile, ['-r', gateScript]);
+  const app = await launchWithOpenHeld(profile);
   try {
     const page = await app.firstWindow();
     page.setDefaultTimeout(6000);
@@ -180,7 +200,7 @@ async function checkAutomaticReopen() {
     assert.deepEqual(await nativePrint(app), { enabled: false, accelerator: 'Cmd+Alt+P' });
     await page.keyboard.press('Meta+Alt+p');
     assert.deepEqual(await calls(page), [], 'The shortcut cannot print while automatic reopen is held');
-    await page.locator('.statusbar .notice').filter({ hasText: /^The register is still opening\.$/ }).waitFor();
+    await noticeIn(page).filter({ hasText: /^The register is still opening\.$/ }).waitFor();
     await app.evaluate(() => globalThis.printOpenGate.release());
 
     await page.getByRole('region', { name: 'Register', exact: true }).getByText('Pending Cloud', { exact: true }).waitFor();
@@ -199,36 +219,100 @@ async function checkAutomaticReopen() {
   }
 }
 
+async function checkFirstRunHandOff() {
+  const title = 'Fictional First Print Lab';
+  const app = await launchWithOpenHeld(join(run, 'seeded-first-run'), { holdReply: true, seedNames: true });
+  try {
+    const page = await app.firstWindow();
+    page.setDefaultTimeout(6000);
+    await assertHidden(app);
+    await stubPrint(page);
+    await createFirstWorkshop(page, title);
+    const id = await waitForOpen(app);
+    const loaded = await page.evaluate(async () => {
+      const { workshopId, roster } = await window.attendwell.sessionView();
+      return { workshopId, names: roster?.participants.map((person) => person.name) };
+    });
+    assert.equal(loaded.workshopId, id);
+    assert.ok(loaded.names?.includes('Aisha Rahman'), 'The real open loaded the fictional seed before its reply was released');
+    await page.getByRole('heading', { name: 'Create your first workshop' }).waitFor();
+    const button = printButtonIn(page);
+    assert.equal(await button.count(), 0, 'The wizard has no register Print button while the open reply is held');
+    assert.equal(await page.locator('.register-print').count(), 0);
+    await expectNativeAvailability(app, false);
+
+    // Leave the form field so the normal command handler receives the print chord.
+    await page.evaluate(() => {
+      document.activeElement.blur();
+      window.addEventListener('keydown', (event) => {
+        if (event.code === 'KeyP') window.printKeyHandled = event.defaultPrevented;
+      });
+    });
+    await page.keyboard.press('Meta+Alt+p');
+    assert.equal(await page.evaluate(() => window.printKeyHandled), true);
+    assert.deepEqual(await calls(page), [], 'The first-run shortcut cannot dispatch a print');
+
+    const command = await openPrintPalette(page);
+    assert.equal(await command.getAttribute('aria-disabled'), 'true');
+    assert.match(await command.textContent(), /Finish setting up first\./);
+    await page.keyboard.press('Enter');
+    assert.deepEqual(await calls(page), [], 'The first-run palette command cannot dispatch a print');
+    await page.keyboard.press('Escape');
+
+    // A command already on its way from the main process still has to be refused by the renderer.
+    await page.evaluate(() => {
+      window.attendwell.onCommand((id) => { if (id === 'register.print') window.receivedPrintCommand = true; });
+    });
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('attendwell:command', 'register.print'));
+    await page.waitForFunction(() => window.receivedPrintCommand === true);
+    assert.deepEqual(await calls(page), [], 'An in-flight print command cannot dispatch during first run');
+
+    await app.evaluate(() => globalThis.printOpenGate.release());
+    await page.getByRole('region', { name: 'Register', exact: true }).getByText('Aisha Rahman', { exact: true }).waitFor();
+    await expectNativeAvailability(app, true);
+    assert.equal(await button.isEnabled(), true);
+    await button.click();
+    await waitForCalls(page, 1);
+    const printed = await calls(page);
+    assert.equal(printed.length, 1);
+    assert.ok(printed[0].includes(title));
+    assert.ok(printed[0].includes(`Session ${id}`));
+    for (const name of loaded.names) assert.ok(printed[0].includes(name), `Missing seeded row ${name}`);
+    assert.doesNotMatch(printed[0], /Pending Cloud|Different Workshop/);
+    await assertHidden(app);
+    console.log('PASS first run refuses the shortcut and command with no Print button while the open reply is held, then prints the seeded register once');
+  } finally {
+    await app.close();
+  }
+}
+
 await checkAutomaticReopen();
+await checkFirstRunHandOff();
 const app = await launch(join(run, 'profile'));
 
 try {
   const page = await app.firstWindow();
   page.setDefaultTimeout(6000);
-  await page.getByText('Set up AttendWell', { exact: true }).click();
-  await page.getByText('Continue', { exact: true }).click();
-  await page.locator('#wf-title').fill('Fictional Setup Workshop');
-  await page.getByRole('button', { name: 'Create workshop' }).click();
+  await assertHidden(app);
+  await stubPrint(page);
+  await createFirstWorkshop(page, 'Fictional Setup Workshop');
   await page.getByRole('button', { name: 'Start check-in' }).waitFor();
   const chooseWorkshop = async (title) => {
     await page.keyboard.press('Meta+Shift+K');
     await page.getByRole('dialog', { name: 'Go to workshop' }).getByText(title, { exact: true }).click();
   };
-  // Install the destination before dispatching any print command. It never reaches the OS.
-  await stubPrint(page);
-  const openPrintPalette = async () => {
-    await page.keyboard.press('Meta+Shift+P');
-    const palette = page.getByRole('dialog', { name: 'Command palette' });
-    await palette.getByRole('textbox').fill('Print the register');
-    return palette.getByRole('option', { name: /Print the register/ });
-  };
-  const printButton = page.getByRole('button', { name: 'Print', exact: true });
-  const notice = page.locator('.statusbar .notice');
+  const printButton = printButtonIn(page);
+  const notice = noticeIn(page);
   assert.equal(await printButton.isDisabled(), true);
   assert.equal(await printButton.getAttribute('title'), 'The register has no people yet.');
+  await expectNativeAvailability(app, false);
   assert.deepEqual(await nativePrint(app), { enabled: false, accelerator: 'Cmd+Alt+P' });
-  assert.equal(await (await openPrintPalette()).getAttribute('aria-disabled'), 'true');
+  assert.equal(await (await openPrintPalette(page)).getAttribute('aria-disabled'), 'true');
   await page.keyboard.press('Escape');
+  await page.keyboard.press('Meta+Alt+p');
+  await notice.filter({ hasText: /^Print the register…: The register has no people yet\.$/ }).waitFor();
+  assert.deepEqual(await calls(page), [], 'The empty first workshop cannot dispatch a print');
+  console.log('PASS a separate empty first workshop refuses print after setup has finished');
   await chooseWorkshop(workshop.title);
 
   const screen = page.getByRole('region', { name: 'Register', exact: true });
@@ -266,7 +350,7 @@ try {
 
   assert.equal(await print.locator('.print-summary').textContent(), '3 of 4 shown · All · search “cloud” · Whole register: 1 of 3 attended');
   const prior = await print.textContent();
-  const printCommand = await openPrintPalette();
+  const printCommand = await openPrintPalette(page);
   assert.equal(await printCommand.getAttribute('aria-disabled'), 'false');
   await printCommand.click();
   await waitForCalls(page, 1);
@@ -291,7 +375,7 @@ try {
   assert.equal(await printButton.isDisabled(), true);
   assert.equal(await printButton.getAttribute('title'), 'Nobody matches this filter or search.');
   await expectNativeAvailability(app, false);
-  assert.equal(await (await openPrintPalette()).getAttribute('aria-disabled'), 'true');
+  assert.equal(await (await openPrintPalette(page)).getAttribute('aria-disabled'), 'true');
   await page.keyboard.press('Escape');
   await search.blur();
   await page.keyboard.press('Meta+Alt+p');
