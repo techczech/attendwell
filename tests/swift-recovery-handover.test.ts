@@ -1,8 +1,9 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { setup } from "./device-helpers";
+import { organiserOrigin, setup } from "./device-helpers";
 
 const swiftPackage = resolve(import.meta.dir, "../ipad/WorkshopCheckInCore");
 const macTest = test.skipIf(process.platform !== "darwin");
@@ -33,14 +34,57 @@ async function exportWithSwift(root: string, roster: unknown, deviceId: string) 
   return readFile(join(root, "swift.attendance-recovery.json"));
 }
 
-macTest("Swift exports the generated host check-in and keeps the operation pending", async () => {
+type SwiftRecovery = {
+  eventId: string;
+  operations: Array<{
+    opId: string;
+    personToken: string;
+    displayName: string;
+    baseRevision: number;
+    windowRevisionSeen: number;
+    recordedAt: string;
+  }>;
+};
+
+async function importRecovery(host: ReturnType<typeof setup>, bytes: Uint8Array, dryRun: boolean) {
+  // The organiser route expects an envelope. Insert the file's original bytes verbatim.
+  const body = Uint8Array.from(Buffer.concat([
+    Buffer.from(`{"dryRun":${dryRun},"file":`),
+    bytes,
+    Buffer.from("}"),
+  ]));
+  const response = await host.organiser(new Request(organiserOrigin + "/api/organiser/recovery-import", {
+    method: "POST",
+    headers: { Origin: organiserOrigin, "Content-Type": "application/json", "X-Attendance-Request": "1" },
+    body,
+  }));
+  return { status: response.status, body: await response.json() };
+}
+
+function registerState(db: Database) {
+  return {
+    checkIns: db.query("SELECT * FROM audit WHERE verb = 'check-in' ORDER BY id").all(),
+    operations: db.query("SELECT * FROM operations ORDER BY opId").all(),
+    present: db.query("SELECT id, name, version FROM people WHERE present = 1 ORDER BY id").all(),
+    holds: db.query("SELECT * FROM device_holds ORDER BY id").all(),
+  };
+}
+
+function databaseVersion(db: Database) {
+  return db.query("PRAGMA data_version").get();
+}
+
+macTest("Swift recovery bytes preview, commit and replay against the original register", async () => {
   const root = await mkdtemp(join(tmpdir(), "attendwell-swift-recovery-"));
-  const host = setup({ dbPath: join(root, "register.sqlite") });
+  const registerPath = join(root, "register.sqlite");
+  const host = setup({ dbPath: registerPath });
+  const readback = new Database(registerPath, { readonly: true });
   try {
     const { credential, deviceId } = await host.pairDevice({ label: "Fixture iPad" });
     const roster = await host.roster(credential);
     const bytes = await exportWithSwift(root, roster, deviceId);
-    expect(JSON.parse(bytes.toString("utf8"))).toMatchObject({
+    const exported = JSON.parse(bytes.toString("utf8")) as SwiftRecovery;
+    expect(exported).toMatchObject({
       format: "attendance-recovery",
       version: 1,
       eventId: roster.eventId,
@@ -49,7 +93,75 @@ macTest("Swift exports the generated host check-in and keeps the operation pendi
       operations: [{ displayName: "Alex Example" }],
     });
     console.info("Swift export: 1 XCTest passed, exact recovery file written, operation still pending.");
+    const operation = exported.operations[0]!;
+    const initial = registerState(readback);
+    const initialVersion = databaseVersion(readback);
+
+    const preview = await importRecovery(host, bytes, true);
+    expect(preview).toMatchObject({
+      status: 200,
+      body: {
+        written: false,
+        counts: { recorded: 1, already: 0, review: 0, refused: 0 },
+        rows: [{ opId: operation.opId, name: "Alex Example", outcome: "recorded" }],
+      },
+    });
+    expect(registerState(readback)).toEqual(initial);
+    expect(databaseVersion(readback)).toEqual(initialVersion);
+
+    const wrongPath = join(root, "another-register.sqlite");
+    const wrong = setup({ dbPath: wrongPath });
+    const wrongReadback = new Database(wrongPath, { readonly: true });
+    try {
+      const otherDevice = await wrong.pairDevice();
+      expect((await wrong.roster(otherDevice.credential)).eventId).not.toBe(exported.eventId);
+      const wrongInitial = registerState(wrongReadback);
+      const wrongVersion = databaseVersion(wrongReadback);
+      for (const dryRun of [true, false]) {
+        const refused = await importRecovery(wrong, bytes, dryRun);
+        expect(refused.status).toBe(409);
+        expect(refused.body.error).toContain("another workshop");
+        expect(registerState(wrongReadback)).toEqual(wrongInitial);
+        expect(databaseVersion(wrongReadback)).toEqual(wrongVersion);
+      }
+    } finally {
+      wrongReadback.close();
+      wrong.store.db.close();
+    }
+
+    expect(await importRecovery(host, bytes, false)).toMatchObject({
+      status: 200,
+      body: {
+        written: true,
+        counts: { recorded: 1, already: 0, review: 0, refused: 0 },
+        rows: [{ opId: operation.opId, name: "Alex Example", outcome: "recorded" }],
+      },
+    });
+    const committed = registerState(readback);
+    expect(committed).toMatchObject({
+      checkIns: [{ participantId: "a", verb: "check-in", deviceId }],
+      operations: [{ opId: operation.opId, participantId: "a", kind: "device-check-in", outcome: "applied", deviceId }],
+      present: [{ id: "a", name: "Alex Example" }],
+      holds: [],
+    });
+    expect(databaseVersion(readback)).not.toEqual(initialVersion);
+
+    expect(await importRecovery(host, bytes, false)).toMatchObject({
+      status: 200,
+      body: {
+        written: true,
+        counts: { recorded: 0, already: 1, review: 0, refused: 0 },
+        rows: [{ opId: operation.opId, outcome: "already" }],
+      },
+    });
+    const { displayName: _displayName, ...liveOperation } = operation;
+    const live = await host.send(credential, liveOperation);
+    expect(live.status).toBe(200);
+    expect(live.body.results).toEqual([{ opId: operation.opId, outcome: "already_applied" }]);
+    expect(registerState(readback)).toEqual(committed);
+    expect(await readFile(join(root, "swift.attendance-recovery.json"))).toEqual(bytes);
   } finally {
+    readback.close();
     host.store.db.close();
     await rm(root, { recursive: true, force: true });
   }
