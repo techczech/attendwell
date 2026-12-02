@@ -203,7 +203,7 @@ test('cancelling the picker leaves the mounted preview and its token importable'
   writeFileSync(r.filePath, JSON.stringify(r.file([alex])));
   const before = readRegister(r.path);
   let picks = 0;
-  let token: string | undefined;
+  let token = '';
   let finishCancellation!: () => void;
   const cancellation = new Promise<void>((resolve) => { finishCancellation = resolve; });
   const ui = await mountRecovery(r.path, async (action, value) => {
