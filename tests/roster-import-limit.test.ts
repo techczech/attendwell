@@ -17,7 +17,7 @@ function roster(count: number): RosterImport {
   };
 }
 
-test('a full import currently counts only the incoming rows and can exceed the register limit', async () => {
+test('a full import refuses to exceed the register limit with retained organiser additions', async () => {
   const { org, store } = setup();
   try {
     const added = await org('POST', '/api/add-participant', { name: 'Manual Attendee' });
@@ -25,12 +25,13 @@ test('a full import currently counts only the incoming rows and can exceed the r
     const manual = store.list().participants.find((p) => p.name === 'Manual Attendee')!;
     store.setAttendance(manual.id, true, manual.version, 'test');
 
-    const imported = await org('POST', '/api/import', roster(500));
-    expect(imported.status).toBe(200);
-    const saved = store.list();
-    expect(saved.participants).toHaveLength(501);
-    expect(saved.participants.find((p) => p.id === manual.id)?.present).toBe(true);
-    expect(saved.source?.filename).toBe('replacement.csv');
+    const before = store.list();
+    const auditBefore = store.db.query('SELECT * FROM audit ORDER BY id').all();
+    const refused = await org('POST', '/api/import', roster(500));
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toBe('The register holds up to 500 people; with this list it would hold 501.');
+    expect(store.list()).toEqual(before);
+    expect(store.db.query('SELECT * FROM audit ORDER BY id').all()).toEqual(auditBefore);
   } finally {
     store.close();
   }
