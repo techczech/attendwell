@@ -1,15 +1,15 @@
 import { afterEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createHandler, type Config } from '../../server/http-attendance.ts';
 import { AttendanceStore } from '../../server/store-attendance.ts';
 import { hashOf, newCredential } from '../../tests/device-helpers.ts';
 import { fixture } from '../../tests/fixtures-attendance.ts';
 import { createFakeRuntime } from '../main/fake-runtime.ts';
-import { NamesService } from '../main/names-service.ts';
+import { NamesService, readRegularFile, type NamesServiceDeps } from '../main/names-service.ts';
 import { createHttpOrganiser } from '../main/organiser-client.ts';
 import type { Result } from '../shared/ipc.ts';
 import type { RecoverySheetView } from '../shared/names-model.ts';
@@ -19,7 +19,7 @@ afterEach(async () => {
   for (const close of closeAfterTest.splice(0).reverse()) await close();
 });
 
-async function recoveryRig() {
+async function recoveryRig(readFile?: NamesServiceDeps['readFile']) {
   const dir = mkdtempSync(join(tmpdir(), 'aw-recovery-sheet-'));
   const path = join(dir, 'register.sqlite');
   const store = new AttendanceStore(path);
@@ -45,7 +45,7 @@ async function recoveryRig() {
   await runtime.openWorkshop(workshop.id);
   await runtime.startSession();
   runtime.fake.setService({ state: 'running', organiserUrl: organiser.origin, participantPort: Number(participant.port), participantOrigin: participant.origin });
-  const names = new NamesService({ port: runtime, organiser: clientFor, written: async () => undefined });
+  const names = new NamesService({ port: runtime, organiser: clientFor, written: async () => undefined, readFile });
   closeAfterTest.push(() => names.close());
 
   const credential = newCredential();
@@ -194,4 +194,76 @@ test('recovery commit holds a booking cancelled after preview and records the un
   expect(repeated.operations).toEqual(committed.operations);
   expect(repeated.people).toEqual(committed.people);
   expect(repeated.audit.filter((row) => row.verb === 'check-in').map((row) => row.participantId)).toEqual(['a']);
+});
+
+test('recovery commit uses the selected file contents even after another file replaces its path', async () => {
+  const r = await recoveryRig();
+  const checked = r.operation('Alex Example');
+  const replacement = r.operation('Bea Example');
+  writeFileSync(r.filePath, JSON.stringify(r.file([checked])));
+  const preview = report(await r.names.openRecovery(r.workshop.id, r.filePath));
+  expect(preview.rows).toEqual([{ opId: checked.opId, name: checked.displayName, outcome: 'recorded' }]);
+
+  renameSync(r.filePath, r.filePath + '.checked');
+  writeFileSync(r.filePath, JSON.stringify(r.file([replacement])));
+
+  const imported = report(await r.names.importRecovery());
+  expect(imported.written).toBe(true);
+  expect(imported.rows).toEqual(preview.rows);
+  expect(imported.counts).toEqual({ recorded: 1, already: 0, review: 0, refused: 0 });
+  const state = readRegister(r.path);
+  expect(state.people.filter((p) => p.present).map((p) => p.id)).toEqual(['a']);
+  expect(state.operations).toEqual([
+    { opId: checked.opId, kind: 'device-check-in', participantId: 'a', outcome: 'applied', reason: null },
+  ]);
+  expect(state.unmatched).toEqual([]);
+});
+
+test('a direct recovery import into a different event refuses the whole file without writes', async () => {
+  const source = await recoveryRig();
+  const other = await recoveryRig();
+  expect(source.eventId).not.toBe(other.eventId);
+  const file = source.file([source.operation('Alex Example'), source.operation('Bea Example')]);
+
+  const before = readRegister(other.path);
+  await expect(other.client.importRecovery(file, false)).rejects.toMatchObject({
+    status: 409,
+    message: expect.stringContaining('another workshop'),
+  });
+  expect(readRegister(other.path)).toEqual(before);
+});
+
+test('a late read from a closed recovery sheet cannot replace the new sheet’s preview', async () => {
+  let releaseOldRead!: () => void;
+  const oldRead = new Promise<void>((resolve) => { releaseOldRead = resolve; });
+  const oldFilename = 'closed-sheet.attendance-recovery.json';
+  const r = await recoveryRig(async (path, max) => {
+    if (basename(path) === oldFilename) await oldRead;
+    return readRegularFile(path, max);
+  });
+  const oldPath = join(dirname(r.filePath), oldFilename);
+  const oldOperation = r.operation('Alex Example');
+  const currentOperation = r.operation('Bea Example');
+  writeFileSync(oldPath, JSON.stringify(r.file([oldOperation])));
+  writeFileSync(r.filePath, JSON.stringify(r.file([currentOperation])));
+
+  const abandoned = r.names.openRecovery(r.workshop.id, oldPath);
+  await r.names.close();
+  const current = await r.names.openRecovery(r.workshop.id, r.filePath).finally(releaseOldRead);
+  await abandoned;
+  expect(report(current).rows.map((row) => row.opId)).toEqual([currentOperation.opId]);
+
+  const imported = report(await r.names.importRecovery());
+  const state = readRegister(r.path);
+  expect({
+    reported: imported.rows.map((row) => row.name),
+    present: state.people.filter((p) => p.present).map((p) => p.id),
+    operations: state.operations,
+  }).toEqual({
+    reported: [currentOperation.displayName],
+    present: ['b'],
+    operations: [
+      { opId: currentOperation.opId, kind: 'device-check-in', participantId: 'b', outcome: 'applied', reason: null },
+    ],
+  });
 });
