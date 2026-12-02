@@ -261,7 +261,7 @@ export function RecoverySheet({ onChoose, onDropPath, onImport, onClose, pathFor
     finally { importing.current = false; }
   };
   const pick = (pickFile: () => Answer): void => {
-    if (!importing.current) void take(pickFile(), true);
+    void take(pickFile(), true);
   };
   const report = view?.report ?? null;
   const done = report?.written === true;
