@@ -145,51 +145,102 @@ async function mountRecovery(
   };
 }
 
-test('a failed replacement on the mounted sheet leaves the first preview importable', async () => {
+test('a failed replacement clears the mounted preview and refuses its token without writes', async () => {
   const r = await recoveryRig();
   const alex = r.operation('Alex Example');
+  const bea = r.operation('Bea Example');
   const badFile = join(dirname(r.filePath), 'broken.attendance-recovery.json');
+  const newFile = join(dirname(r.filePath), 'new.attendance-recovery.json');
   writeFileSync(r.filePath, JSON.stringify(r.file([alex])));
   writeFileSync(badFile, '{');
+  writeFileSync(newFile, JSON.stringify(r.file([bea])));
   const before = readRegister(r.path);
 
   let chosen = r.filePath;
   let firstToken: string | undefined;
-  const seenTokens: string[] = [];
   const ui = await mountRecovery(r.path, async (action, token) => {
     if (action === 'choose') {
       const preview = await r.names.openRecovery(r.workshop.id, chosen);
       if (preview.ok) firstToken ??= preview.value.token;
       return preview;
     }
-    if (action === 'import' && token) {
-      seenTokens.push(token);
-      return r.names.importRecovery(r.workshop.id, token);
-    }
+    if (action === 'import' && token) return r.names.importRecovery(r.workshop.id, token);
     throw new Error('Unexpected recovery action: ' + action);
   });
   await ui.choose.click();
   await ui.preview.getByText(basename(r.filePath), { exact: true }).waitFor();
   expect(await ui.importButton.isEnabled()).toBe(true);
+  if (!firstToken) throw new Error('Expected the first preview to have a token');
 
   chosen = badFile;
   await ui.choose.click();
   await ui.alert.getByText('This is not an iPad recovery file.', { exact: true }).waitFor();
-  await ui.preview.getByText(basename(r.filePath), { exact: true }).waitFor();
-  expect(await ui.importButton.isEnabled()).toBe(true);
-  expect(firstToken).toBeDefined();
+  expect(await ui.preview.count()).toBe(0);
+  expect(await ui.importButton.isEnabled()).toBe(false);
+  expect(await r.names.importRecovery(r.workshop.id, firstToken)).toEqual({
+    ok: false, error: 'The sheet was closed or changed. Try again.',
+  });
   expect(readRegister(r.path)).toEqual(before);
 
+  chosen = newFile;
+  await ui.choose.click();
+  await ui.preview.getByText(basename(newFile), { exact: true }).waitFor();
+  expect(await ui.alert.count()).toBe(0);
   await ui.importButton.click();
   await ui.dialog.getByRole('button', { name: 'Done', exact: true }).waitFor();
-  expect(seenTokens).toEqual([firstToken!]);
   const after = readRegister(r.path);
-  expect(after.people.filter((p) => p.present).map((p) => p.id)).toEqual(['a']);
+  expect(after.people.filter((p) => p.present).map((p) => p.id)).toEqual(['b']);
   expect(after.operations).toEqual([
+    { opId: bea.opId, kind: 'device-check-in', participantId: 'b', outcome: 'applied', reason: null },
+  ]);
+  expect(after.audit.filter((row) => row.verb === 'check-in').map((row) => row.participantId)).toEqual(['b']);
+  expect(after.unmatched).toEqual([]);
+}, 30_000);
+
+test('cancelling the picker leaves the mounted preview and its token importable', async () => {
+  const r = await recoveryRig();
+  const alex = r.operation('Alex Example');
+  writeFileSync(r.filePath, JSON.stringify(r.file([alex])));
+  const before = readRegister(r.path);
+  let picks = 0;
+  let token: string | undefined;
+  let finishCancellation!: () => void;
+  const cancellation = new Promise<void>((resolve) => { finishCancellation = resolve; });
+  const ui = await mountRecovery(r.path, async (action, value) => {
+    if (action === 'import' && value) {
+      expect(value).toBe(token);
+      return r.names.importRecovery(r.workshop.id, value);
+    }
+    if (action === 'choose') {
+      if (++picks === 1) {
+        const opened = await r.names.openRecovery(r.workshop.id, r.filePath);
+        token = sheet(opened).token;
+        return opened;
+      }
+      await cancellation;
+      return { ok: true, value: null };
+    }
+    throw new Error('Unexpected recovery action: ' + action);
+  });
+  await ui.choose.click();
+  await ui.preview.getByText(basename(r.filePath), { exact: true }).waitFor();
+  await ui.choose.click();
+  try {
+    expect(await ui.choose.isEnabled()).toBe(false);
+  } finally {
+    finishCancellation();
+  }
+  await ui.choose.and(ui.dialog.locator('button:enabled')).waitFor();
+  expect(picks).toBe(2);
+  expect(await ui.alert.count()).toBe(0);
+  await ui.preview.getByText(basename(r.filePath), { exact: true }).waitFor();
+  expect(await ui.importButton.isEnabled()).toBe(true);
+  expect(readRegister(r.path)).toEqual(before);
+  await ui.importButton.click();
+  await ui.dialog.getByRole('button', { name: 'Done', exact: true }).waitFor();
+  expect(readRegister(r.path).operations).toEqual([
     { opId: alex.opId, kind: 'device-check-in', participantId: 'a', outcome: 'applied', reason: null },
   ]);
-  expect(after.audit.filter((row) => row.verb === 'check-in').map((row) => row.participantId)).toEqual(['a']);
-  expect(after.unmatched).toEqual([]);
 }, 30_000);
 
 test('recovery commit counts a check-in uploaded live after preview as already recorded', async () => {
@@ -340,7 +391,11 @@ test('a recovery import accepts only the latest shown file for the open workshop
   writeFileSync(r.filePath, JSON.stringify({ ...r.file([alex]), eventId: 'evt_other' }));
   expect(await r.names.openRecovery(r.workshop.id, r.filePath)).toMatchObject({ ok: false, error: expect.stringContaining('another workshop') });
   expect(readRegister(r.path)).toEqual(before);
-  expect(report(await r.names.importRecovery(r.workshop.id, current.value.token)).rows).toEqual([
+  expect(await r.names.importRecovery(r.workshop.id, current.value.token)).toMatchObject({ ok: false });
+  expect(readRegister(r.path)).toEqual(before);
+  writeFileSync(r.filePath, JSON.stringify(r.file([bea])));
+  const pickedAgain = sheet(await r.names.openRecovery(r.workshop.id, r.filePath));
+  expect(report(await r.names.importRecovery(r.workshop.id, pickedAgain.token)).rows).toEqual([
     { opId: bea.opId, name: bea.displayName, outcome: 'recorded' },
   ]);
 });
