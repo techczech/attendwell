@@ -21,7 +21,10 @@ afterEach(async () => {
   for (const close of closeAfterTest.splice(0).reverse()) await close();
 });
 
-async function recoveryRig(readFile?: NamesServiceDeps['readFile']) {
+async function recoveryRig(
+  readFile?: NamesServiceDeps['readFile'],
+  allowCommit?: () => Promise<boolean>,
+) {
   const dir = mkdtempSync(join(tmpdir(), 'aw-recovery-sheet-'));
   const path = join(dir, 'register.sqlite');
   const store = new AttendanceStore(path);
@@ -32,7 +35,16 @@ async function recoveryRig(readFile?: NamesServiceDeps['readFile']) {
 
   // Use the real HTTP handlers on ephemeral loopback ports. Only the desktop runtime shell is fake.
   function listen(config: Omit<Config, 'origin' | 'users' | 'now'>) {
-    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: (request) => handler(request) });
+    const server = Bun.serve({
+      hostname: '127.0.0.1', port: 0,
+      fetch: async (request) => {
+        if (allowCommit && config.localAdmin && new URL(request.url).pathname === '/api/organiser/recovery-import') {
+          const { dryRun } = await request.clone().json() as { dryRun: boolean };
+          if (!dryRun && !(await allowCommit())) return new Response(null, { status: 503 });
+        }
+        return handler(request);
+      },
+    });
     closeAfterTest.push(async () => { await server.stop(true); });
     const handler = createHandler(store, { ...config, origin: server.url.origin, users: {}, now }, dir);
     return server.url;
@@ -134,6 +146,7 @@ async function mountRecovery(
   expect(await app.evaluate(({ BrowserWindow }) =>
     BrowserWindow.getAllWindows().map((window) => window.isVisible()))).toEqual([false]);
   await page.exposeFunction('recoveryAction', act);
+  await page.exposeFunction('recoveryBarrier', () => undefined);
   await page.addScriptTag({ content: await bundle.outputs[0]!.text() });
   const dialog = page.getByRole('dialog', { name: 'Import iPad recovery file' });
   return {
@@ -142,6 +155,13 @@ async function mountRecovery(
     alert: dialog.getByRole('alert'),
     choose: dialog.getByRole('button', { name: 'Choose file' }),
     importButton: dialog.getByRole('button', { name: 'Import check-ins' }),
+    drop: (filename: string) => dialog.locator('.dropzone').evaluate(async (target, name) => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File(['fixture'], name));
+      target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
+      // Cross the same binding channel after dispatch so a drop call cannot arrive after the test inspects it.
+      await (window as Window & { recoveryBarrier(): Promise<void> }).recoveryBarrier();
+    }, filename),
   };
 }
 
@@ -241,6 +261,75 @@ test('cancelling the picker leaves the mounted preview and its token importable'
   expect(readRegister(r.path).operations).toEqual([
     { opId: alex.opId, kind: 'device-check-in', participantId: 'a', outcome: 'applied', reason: null },
   ]);
+}, 30_000);
+
+test.each([true, false])('a drop during a gated import cannot replace the result (commit accepted: %s)', async (acceptCommit) => {
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let commitRequests = 0;
+  const r = await recoveryRig(undefined, async () => {
+    commitRequests += 1;
+    entered();
+    await gate;
+    return acceptCommit;
+  });
+  const alex = r.operation('Alex Example');
+  const bea = r.operation('Bea Example');
+  const dropped = 'dropped.attendance-recovery.json';
+  writeFileSync(r.filePath, JSON.stringify(r.file([alex])));
+  writeFileSync(join(dirname(r.filePath), dropped), JSON.stringify(r.file([bea])));
+  const before = readRegister(r.path);
+
+  const drops: string[] = [];
+  const ui = await mountRecovery(r.path, async (action, value) => {
+    if (action === 'choose') return r.names.openRecovery(r.workshop.id, r.filePath);
+    if (action === 'import' && value) return r.names.importRecovery(r.workshop.id, value);
+    if (action === 'drop' && value === dropped) {
+      drops.push(value);
+      return r.names.openRecovery(r.workshop.id, join(dirname(r.filePath), dropped));
+    }
+    throw new Error('Unexpected recovery action: ' + action);
+  });
+  await ui.choose.click();
+  await ui.preview.getByText(basename(r.filePath), { exact: true }).waitFor();
+  try {
+    await ui.importButton.click();
+    await started;
+    expect(await ui.choose.isEnabled()).toBe(false);
+    await ui.drop(dropped);
+    expect(drops).toEqual([]);
+    expect(readRegister(r.path)).toEqual(before);
+  } finally {
+    release();
+  }
+
+  if (acceptCommit) {
+    await ui.dialog.getByRole('button', { name: 'Done', exact: true }).waitFor();
+  } else {
+    await ui.alert.getByText('The register refused that change.', { exact: true }).waitFor();
+  }
+  await ui.preview.getByText(basename(r.filePath), { exact: true }).waitFor();
+  const after = readRegister(r.path);
+  expect(commitRequests).toBe(1);
+  if (acceptCommit) {
+    expect(after.people.filter((p) => p.present).map((p) => p.id)).toEqual(['a']);
+    expect(after.operations).toEqual([
+      { opId: alex.opId, kind: 'device-check-in', participantId: 'a', outcome: 'applied', reason: null },
+    ]);
+    expect(after.audit.filter((row) => row.verb === 'check-in').map((row) => row.participantId)).toEqual(['a']);
+    expect(after.unmatched).toEqual([]);
+  } else {
+    expect(after).toEqual(before);
+  }
+
+  await ui.drop(dropped);
+  await ui.preview.getByText(dropped, { exact: true }).waitFor();
+  expect(drops).toEqual([dropped]);
+  expect(await ui.alert.count()).toBe(0);
+  expect(await ui.importButton.isEnabled()).toBe(true);
+  expect(readRegister(r.path)).toEqual(after);
 }, 30_000);
 
 test('recovery commit counts a check-in uploaded live after preview as already recorded', async () => {
