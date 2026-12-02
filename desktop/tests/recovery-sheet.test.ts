@@ -1,0 +1,145 @@
+import { afterEach, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHandler, type Config } from '../../server/http-attendance.ts';
+import { AttendanceStore } from '../../server/store-attendance.ts';
+import { hashOf, newCredential } from '../../tests/device-helpers.ts';
+import { fixture } from '../../tests/fixtures-attendance.ts';
+import { createFakeRuntime } from '../main/fake-runtime.ts';
+import { NamesService } from '../main/names-service.ts';
+import { createHttpOrganiser } from '../main/organiser-client.ts';
+import type { Result } from '../shared/ipc.ts';
+import type { RecoverySheetView } from '../shared/names-model.ts';
+
+const closeAfterTest: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  for (const close of closeAfterTest.splice(0).reverse()) await close();
+});
+
+async function recoveryRig() {
+  const dir = mkdtempSync(join(tmpdir(), 'aw-recovery-sheet-'));
+  const path = join(dir, 'register.sqlite');
+  const store = new AttendanceStore(path);
+  closeAfterTest.push(() => store.close());
+  const now = () => Date.parse('2030-01-15T12:50:00Z');
+  store.import(fixture, 'test');
+  store.initParticipantWindow(60, now());
+
+  // Use the real HTTP handlers on ephemeral loopback ports. Only the desktop runtime shell is fake.
+  function listen(config: Omit<Config, 'origin' | 'users' | 'now'>) {
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: (request) => handler(request) });
+    closeAfterTest.push(async () => { await server.stop(true); });
+    const handler = createHandler(store, { ...config, origin: server.url.origin, users: {}, now }, dir);
+    return server.url;
+  }
+  const participant = listen({ participantOnly: true });
+  const key = randomBytes(32).toString('base64url');
+  const organiser = listen({ localAdmin: true, organiserBearer: key, participantOrigin: participant.origin });
+  const clientFor = (url: string) => createHttpOrganiser(url, fetch, 8000, () => key);
+  const client = clientFor(organiser.origin);
+  const runtime = createFakeRuntime({ dataRoot: dir });
+  const workshop = await runtime.workshops.create({ title: 'Fictional Recovery Workshop', date: '2030-01-15' });
+  await runtime.openWorkshop(workshop.id);
+  await runtime.startSession();
+  runtime.fake.setService({ state: 'running', organiserUrl: organiser.origin, participantPort: Number(participant.port), participantOrigin: participant.origin });
+  const names = new NamesService({ port: runtime, organiser: clientFor, written: async () => undefined });
+  closeAfterTest.push(() => names.close());
+
+  const credential = newCredential();
+  async function device(route: string, status: number, data?: unknown): Promise<Response> {
+    const response = await fetch(new URL('/device/v1/' + route, participant), {
+      method: data === undefined ? 'GET' : 'POST',
+      headers: { 'X-Attendance-Device-Protocol': '1', 'Content-Type': 'application/json', Authorization: 'Bearer ' + credential },
+      ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+    });
+    expect(response.status).toBe(status);
+    return response;
+  }
+  const { shortCode } = await client.createPairing({ label: 'Fixture iPad' });
+  const { deviceId } = await (await device('pair', 201, {
+    code: shortCode.replace('-', ''), credentialHash: hashOf(credential),
+  })).json() as { deviceId: string };
+  const snap = await (await device('roster', 200)).json() as {
+    eventId: string; eventCode: string; window: { revision: number };
+    people: Array<{ displayName: string; personToken: string; revision: number }>;
+  };
+  const recordedAt = new Date(now()).toISOString();
+  function operation(name: string) {
+    const person = snap.people.find((p) => p.displayName === name);
+    if (!person) throw new Error('Fixture attendee missing from the device roster: ' + name);
+    return {
+      opId: crypto.randomUUID(), displayName: name, personToken: person.personToken,
+      baseRevision: person.revision, windowRevisionSeen: snap.window.revision, recordedAt,
+    };
+  }
+  const file = (operations: ReturnType<typeof operation>[]) => ({
+    format: 'attendance-recovery', version: 1, eventId: snap.eventId, eventCode: snap.eventCode, deviceId,
+    exportedAt: recordedAt, operations,
+  });
+  const filePath = join(dir, 'door.attendance-recovery.json');
+
+  return { names, workshop, path, client, operation, file, filePath, device, eventId: snap.eventId };
+}
+
+// Read from a second SQLite connection so the assertions observe committed register state.
+function readRegister(path: string) {
+  const db = new Database(path, { readonly: true });
+  try {
+    return {
+      people: db.query('SELECT id, booking, present, version FROM people ORDER BY id').all() as
+        Array<{ id: string; booking: string; present: number; version: number }>,
+      operations: db.query('SELECT opId, kind, participantId, outcome, reason FROM operations ORDER BY rowid').all(),
+      audit: db.query('SELECT id, verb, participantId FROM audit ORDER BY id').all() as
+        Array<{ id: number; verb: string; participantId: string | null }>,
+      unmatched: db.query('SELECT opId, reason FROM device_holds ORDER BY id').all(),
+    };
+  } finally { db.close(); }
+}
+
+function report(result: Result<RecoverySheetView>) {
+  if (!result.ok) throw new Error(result.error);
+  if (!result.value.report) throw new Error('Recovery sheet returned no report');
+  return result.value.report;
+}
+
+test('recovery commit counts a check-in uploaded live after preview as already recorded', async () => {
+  const r = await recoveryRig();
+  const alex = r.operation('Alex Example');
+  const bea = r.operation('Bea Example');
+  writeFileSync(r.filePath, JSON.stringify(r.file([alex, bea])));
+
+  const before = readRegister(r.path);
+  const preview = report(await r.names.openRecovery(r.workshop.id, r.filePath));
+  expect(preview.written).toBe(false);
+  expect(preview.counts).toEqual({ recorded: 2, already: 0, review: 0, refused: 0 });
+  expect(readRegister(r.path)).toEqual(before);
+
+  const { displayName: _, ...wire } = alex;
+  const live = await r.device('operations', 200, { eventId: r.eventId, operations: [wire] });
+  expect(await live.json()).toMatchObject({ results: [{ opId: alex.opId, outcome: 'applied' }] });
+  expect(readRegister(r.path).people.filter((p) => p.present).map((p) => p.id)).toEqual(['a']);
+
+  const imported = report(await r.names.importRecovery());
+  expect(imported.written).toBe(true);
+  expect(imported.counts).toEqual({ recorded: 1, already: 1, review: 0, refused: 0 });
+  expect(imported.rows).toEqual([
+    { opId: alex.opId, name: alex.displayName, outcome: 'already' },
+    { opId: bea.opId, name: bea.displayName, outcome: 'recorded' },
+  ]);
+
+  report(await r.names.openRecovery(r.workshop.id, r.filePath));
+  const replay = report(await r.names.importRecovery());
+  expect(replay.counts).toEqual({ recorded: 0, already: 2, review: 0, refused: 0 });
+  expect(replay.rows).toEqual(imported.rows.map((row) => ({ ...row, outcome: 'already' })));
+  const after = readRegister(r.path);
+  expect(after.people.filter((p) => p.present).map((p) => p.id)).toEqual(['a', 'b']);
+  expect(after.operations).toEqual([
+    { opId: alex.opId, kind: 'device-check-in', participantId: 'a', outcome: 'applied', reason: null },
+    { opId: bea.opId, kind: 'device-check-in', participantId: 'b', outcome: 'applied', reason: null },
+  ]);
+  expect(after.audit.filter((row) => row.verb === 'check-in').map((row) => row.participantId)).toEqual(['a', 'b']);
+  expect(after.unmatched).toEqual([]);
+});
