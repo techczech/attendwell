@@ -239,13 +239,17 @@ export function RecoverySheet({ onChoose, onDropPath, onImport, onClose, pathFor
   const [busy, setBusy] = useState(false);
   const [over, setOver] = useState(false);
   const seq = useRef(0);
-  const take = async (p: Answer): Promise<void> => {
+  const take = async (p: Answer, pickingFile: boolean): Promise<void> => {
     const n = ++seq.current;
     setBusy(true);
     const r = await p;
     if (n !== seq.current) return;
     setBusy(false);
-    if (!r.ok) { setError(r.error); return; }
+    if (!r.ok) {
+      if (pickingFile) setView(null);
+      setError(r.error);
+      return;
+    }
     const v = asRecovery(r);
     if (v) { setView(v); setError(null); }
   };
@@ -257,13 +261,13 @@ export function RecoverySheet({ onChoose, onDropPath, onImport, onClose, pathFor
       foot={done ? <button type="button" className="btn primary" onClick={onClose}>Done</button> : (
         <>
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
-          <button type="button" className="btn primary" disabled={busy || !report || report.counts.recorded + report.counts.review === 0} onClick={() => { if (view) void take(onImport(view.token)); }}>Import check-ins</button>
+          <button type="button" className="btn primary" disabled={busy || !report || report.counts.recorded + report.counts.review === 0} onClick={() => { if (view) void take(onImport(view.token), false); }}>Import check-ins</button>
         </>
       )}>
       <div className={`dropzone ${over ? 'over' : ''}`} onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
-        onDrop={(e) => { e.preventDefault(); setOver(false); const f = e.dataTransfer.files[0]; if (f) { const p = pathForFile(f); if (p) void take(onDropPath(p)); } }}>
+        onDrop={(e) => { e.preventDefault(); setOver(false); const f = e.dataTransfer.files[0]; if (f) { const p = pathForFile(f); if (p) void take(onDropPath(p), true); } }}>
         <Icon name="file-input" size={30} />
-        <span>Drop the file here, or <button type="button" className="btn small" disabled={busy} onClick={() => void take(onChoose())}>Choose file</button></span>
+        <span>Drop the file here, or <button type="button" className="btn small" disabled={busy} onClick={() => void take(onChoose(), true)}>Choose file</button></span>
       </div>
       {error ? <div className="warn-card" role="alert"><Icon name="circle-alert" size={16} /><span>{error}</span></div> : null}
       {report && view ? (
