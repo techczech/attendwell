@@ -88,6 +88,7 @@ const CHANGED = 'The list changed after the preview. Check the new preview, then
 
 export class NamesService {
   private state: NamesState | RecoveryState | null = null;
+  private namesFileRequest: symbol | null = null;
   private recoveryRequest: string | null = null;
   private lease: { id: string; lease: RegisterLease } | null = null;
   /** Bumped when the sheet closes or moves to another workshop: a register still being opened for the old one is stopped as it arrives. */
@@ -150,7 +151,8 @@ export class NamesService {
     };
   }
 
-  private async preview(s: NamesState): Promise<Result<NamesSheetView>> {
+  private async preview(s: NamesState, fileRequest?: symbol): Promise<Result<NamesSheetView>> {
+    this.namesFileRequest = fileRequest ?? null;
     this.recoveryRequest = null;
     s.plan = null;
     s.token = null;
@@ -160,7 +162,9 @@ export class NamesService {
     if (s.rows.length > MAX_LIST_ROWS) { s.plan = null; return { ok: true, value: this.view(s, `This list has more than ${MAX_LIST_ROWS} rows. A register holds up to 500 people.`) }; }
     try {
       const c = await this.client(s.workshopId);
+      if (fileRequest && this.namesFileRequest !== fileRequest) return { ok: false, error: SHEET_CHANGED };
       const r = await c.addNames(request(s), true);
+      if (fileRequest && this.namesFileRequest !== fileRequest) return { ok: false, error: SHEET_CHANGED };
       s.plan = r.plan;
       s.token = tokenOf(s);
       return { ok: true, value: this.view(s) };
@@ -175,11 +179,15 @@ export class NamesService {
 
   /** Import a file: CSV, TSV, text or XLSX, read here. Columns are guessed; `remap` changes them. */
   async openFile(workshopId: string, path: string): Promise<Result<NamesSheetView>> {
+    // A file read can outlive its sheet or a newer selection.
+    const request = Symbol();
+    this.namesFileRequest = request;
     try {
       const ext = extname(path).toLowerCase();
       if (ext === '.xls') throw new FileError('This is an older Excel file (.xls). Save it as .xlsx or CSV, then try again.');
       if (ext === '.numbers' || ext === '.ods') throw new FileError('Export it as CSV or Excel (.xlsx) first, then import that file.');
       const bytes = await this.read(path, MAX_LIST_FILE);
+      if (this.namesFileRequest !== request) return { ok: false, error: SHEET_CHANGED };
       const sha256 = createHash('sha256').update(bytes).digest('hex');
       const zip = bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
       let table: string[][];
@@ -192,7 +200,7 @@ export class NamesService {
       }
       table = trimRows(table);
       const mapping = detectMapping(table);
-      return this.preview({ kind: 'names', workshopId, source: 'file', filename: basename(path).slice(0, 250), sha256, table, date1904, mapping, rows: rowsFromTable(table, mapping, { date1904 }), plan: null, updateBookings: false, token: null, written: false });
+      return this.preview({ kind: 'names', workshopId, source: 'file', filename: basename(path).slice(0, 250), sha256, table, date1904, mapping, rows: rowsFromTable(table, mapping, { date1904 }), plan: null, updateBookings: false, token: null, written: false }, request);
     } catch (e) { return fail(e, 'That file could not be read.'); }
   }
 
@@ -247,6 +255,7 @@ export class NamesService {
 
   /** Read an iPad's recovery file and preview what importing it would record. */
   async openRecovery(workshopId: string, path: string): Promise<Result<RecoverySheetView>> {
+    this.namesFileRequest = null;
     const filename = basename(path).slice(0, 250);
     const token = randomBytes(32).toString('hex');
     this.recoveryRequest = token;
@@ -283,6 +292,7 @@ export class NamesService {
 
   /** The sheet closed: nothing is kept, and a register opened for it is stopped. */
   async close(): Promise<void> {
+    this.namesFileRequest = null;
     this.recoveryRequest = null;
     this.state = null;
     this.gen += 1;

@@ -173,15 +173,72 @@ describe('recovery files (fake runtime)', () => {
 });
 
 describe('against the real register handler', () => {
-  async function realRig() {
+  async function realRig(
+    readFile?: ConstructorParameters<typeof NamesService>[0]['readFile'],
+    beforeRequest?: (request: Request) => Promise<void>,
+  ) {
     const s = registerSetup();
-    const viaHandler = (async (url: string, init?: RequestInit) => s.organiser(new Request(url, init))) as unknown as typeof fetch;
+    const viaHandler = (async (url: string, init?: RequestInit) => {
+      const request = new Request(url, init);
+      await beforeRequest?.(request);
+      return s.organiser(request);
+    }) as unknown as typeof fetch;
     const dir = temp();
     const rt = createFakeRuntime({ dataRoot: dir });
     const w = await rt.workshops.create({ title: 'Example Hands-On Workshop', date: '2030-01-15' });
-    const names = new NamesService({ port: rt, organiser: () => createHttpOrganiser(organiserOrigin, viaHandler), written: async () => undefined });
+    const names = new NamesService({ port: rt, organiser: () => createHttpOrganiser(organiserOrigin, viaHandler), written: async () => undefined, ...(readFile ? { readFile } : {}) });
     return { s, w, names, dir };
   }
+  test('a late name-list read cannot replace the reopened sheet preview', async () => {
+    const slow = Promise.withResolvers<Uint8Array>();
+    const r = await realRig((path, max) => path.endsWith('old.csv') ? slow.promise : readRegularFile(path, max));
+    try {
+      const old = r.names.openFile(r.w.id, join(r.dir, 'old.csv'));
+      await r.names.close();
+      const newFile = join(r.dir, 'current.csv');
+      writeFileSync(newFile, 'Name,Email\nCurrent Example,current@example.org\n');
+      const current = await r.names.openFile(r.w.id, newFile);
+      expect(tok(current)).toMatch(/^[0-9a-f]{64}$/);
+
+      slow.resolve(Buffer.from('Name,Email\nOld Example,old@example.org\n'));
+      expect(await old).toEqual({ ok: false, error: 'The sheet was closed or changed. Try again.' });
+      expect(r.s.store.list().participants).toHaveLength(6);
+      expect(await r.names.add(tok(current))).toMatchObject({ ok: true, value: { written: true } });
+      expect(r.s.store.list().participants.map((p) => p.name)).toContain('Current Example');
+      expect(r.s.store.list().participants.map((p) => p.name)).not.toContain('Old Example');
+    } finally {
+      await r.names.close();
+      r.s.store.close();
+    }
+  });
+  test('a superseded dry-run response cannot return an addable file preview', async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const r = await realRig(undefined, async (request) => {
+      if (new URL(request.url).pathname !== '/api/names') return;
+      const body = await request.clone().json() as { dryRun: boolean; source: { filename: string } };
+      if (!body.dryRun || body.source.filename !== 'first.csv') return;
+      entered.resolve();
+      await release.promise;
+    });
+    try {
+      const first = join(r.dir, 'first.csv');
+      writeFileSync(first, 'Name,Email\nFirst Example,first@example.org\n');
+      const pending = r.names.openFile(r.w.id, first);
+      await entered.promise;
+      const edited = await r.names.pastePreview(r.w.id, 'Current Example, current@example.org');
+      release.resolve();
+
+      expect(await pending).toEqual({ ok: false, error: 'The sheet was closed or changed. Try again.' });
+      expect(await r.names.add(tok(edited))).toMatchObject({ ok: true, value: { written: true } });
+      expect(r.s.store.list().participants.filter((p) => p.email === 'current@example.org').map((p) => p.name)).toEqual(['Current Example']);
+      expect(r.s.store.list().participants).toHaveLength(7);
+    } finally {
+      release.resolve();
+      await r.names.close();
+      r.s.store.close();
+    }
+  });
   test('paste, preview, add, and the same list again: the register refuses a second add and nothing changes', async () => {
     const r = await realRig();
     const p = await r.names.pastePreview(r.w.id, 'Name, Email\nAlex Again, ALEX@example.org\nRowan Blake\nRowan Blake, rowan@example.org\n');
