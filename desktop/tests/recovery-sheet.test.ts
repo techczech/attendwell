@@ -16,6 +16,8 @@ import type { Result } from '../shared/ipc.ts';
 import type { RecoverySheetView } from '../shared/names-model.ts';
 import type { RecoveryAction } from './fixtures/recovery-sheet-renderer.tsx';
 
+declare const recoveryBarrier: () => Promise<void>;
+
 const closeAfterTest: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const close of closeAfterTest.splice(0).reverse()) await close();
@@ -160,7 +162,7 @@ async function mountRecovery(
       dataTransfer.items.add(new File(['fixture'], name));
       target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
       // Cross the same binding channel after dispatch so a drop call cannot arrive after the test inspects it.
-      await (window as Window & { recoveryBarrier(): Promise<void> }).recoveryBarrier();
+      await recoveryBarrier();
     }, filename),
   };
 }
