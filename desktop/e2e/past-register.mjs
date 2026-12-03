@@ -29,7 +29,7 @@ const person = (id, name, present = false) => ({
   id, name, email: `${id}@example.invalid`, present, booking: 'confirmed', admitted: false,
   version: 1, updatedAt: present ? '2024-02-15T13:05:00Z' : null,
 });
-const currentPeople = [person('lamp-blue', 'Blue Lantern', true), person('lamp-red', 'Red Lantern')];
+const currentPeople = [person('lamp-blue', 'Blue Lantern'), person('lamp-red', 'Red Lantern')];
 const pastPeople = [person('kite-blue', 'Blue Kite', true), person('kite-red', 'Red Kite', true), person('kite-gold', 'Gold Kite')];
 
 const registerFile = (workshop) => join(registers, workshop.id, 'register.json');
@@ -71,7 +71,7 @@ try {
   const currentSaved = readRegister(current);
   const pastSaved = readRegister(past);
   assert.equal(await currentRow.locator('.row-stat b').textContent(), `${currentSaved.participants.length} names`);
-  assert.equal(await currentRow.locator('.row-stat small').textContent(), `${attended(currentSaved.participants)} here`);
+  assert.equal(await currentRow.locator('.row-stat small').textContent(), 'No one here yet');
   assert.equal(await pastRow.locator('.row-stat b').textContent(), `${attended(pastSaved.participants)} of ${pastSaved.participants.length} attended`);
   await pastRow.getByText('Finished', { exact: true }).waitFor();
 
