@@ -114,16 +114,39 @@ try {
   assert.equal(live.session, 'running');
   assert.equal(live.tunnel.state, 'online');
 
-  await showLibrary();
-  await pastRow.dblclick();
-  await page.getByRole('status', { name: 'Check-in: Read only', exact: true }).waitFor();
-  await register.getByRole('note').filter({ hasText: /The register is shown as it was saved/ }).waitFor();
-  await assertProjection(pastSaved.participants, 'Past workshop', true);
-  const pastView = await sessionView();
-  assert.equal(pastView.workshopId, past.id);
-  assert.equal(pastView.registerOpen, false);
-  assert.equal(pastView.otherLive, true);
-  assert.deepEqual(pastView.runtime, live);
+  const connectionEvents = () => readFileSync(join(profile, 'logs', 'attendwell.log'), 'utf8')
+    .split('\n').filter((line) => /^\S+ (?:Check-in (?:starting|started|closing|closed)|Tunnel |Register (?:starting|running|stopped|restarting|failed))/.test(line));
+  const starts = () => app.evaluate(() => globalThis.__attendwellFake.starts());
+  const eventsAtStart = connectionEvents();
+  assert.equal(await starts(), 1);
+  assert.ok(eventsAtStart.some((line) => line.endsWith(`Check-in started (workshop ${current.id}).`)));
+  assert.ok(eventsAtStart.some((line) => line.includes('Tunnel online at ')));
+
+  const openPast = async (label) => {
+    await showLibrary();
+    await pastRow.dblclick();
+    await page.getByRole('status', { name: 'Check-in: Read only', exact: true }).waitFor();
+    await register.getByRole('note').filter({ hasText: /The register is shown as it was saved/ }).waitFor();
+    await assertProjection(pastSaved.participants, label, true);
+    const view = await sessionView();
+    assert.equal(view.workshopId, past.id);
+    assert.equal(view.registerOpen, false);
+    assert.equal(view.otherLive, true);
+    assert.deepEqual(view.runtime, live);
+  };
+  const openCurrent = async (people, label) => {
+    await showLibrary();
+    await currentRow.dblclick();
+    await online.waitFor();
+    await rowFor(currentPeople[1].name).waitFor();
+    const view = await sessionView();
+    assert.equal(view.workshopId, current.id);
+    assert.equal(view.registerOpen, true);
+    assert.deepEqual(view.runtime, live);
+    await assertProjection(people, label, false);
+  };
+
+  await openPast('Past workshop');
 
   const reopen = page.getByRole('button', { name: 'Reopen check-in', exact: true });
   assert.equal(await reopen.isDisabled(), true);
@@ -137,13 +160,7 @@ try {
   assert.deepEqual((await sessionView()).runtime, live);
   assert.deepEqual(readFileSync(registerFile(past)), pastBytes);
 
-  await showLibrary();
-  await currentRow.dblclick();
-  await online.waitFor();
-  await rowFor(currentPeople[1].name).waitFor();
-  assert.equal((await sessionView()).workshopId, current.id);
-  assert.deepEqual((await sessionView()).runtime, live);
-  await assertProjection(currentSaved.participants, 'Returned current workshop', false);
+  await openCurrent(currentSaved.participants, 'Returned current workshop');
 
   const currentAbsent = rowFor(currentPeople[1].name);
   await currentAbsent.click();
@@ -152,10 +169,14 @@ try {
   const currentAfterMark = currentPeople.map((p) => p.id === currentPeople[1].id ? { ...p, present: true } : p);
   await assertProjection(currentAfterMark, 'Current workshop after check-in', false);
 
+  await openPast('Reopened past workshop');
+  await openCurrent(currentAfterMark, 'Reopened current workshop');
+  assert.equal(await starts(), 1, 'Viewing registers starts no new check-in');
+  assert.deepEqual(connectionEvents(), eventsAtStart, 'Viewing registers changes no connection state');
+  console.log('PASS both reopened registers show their own attendance without starting or stopping a connection');
 } finally {
   await app.close();
 }
-
 
 // The stand-in persists its live register on graceful shutdown. Read both files outside Electron.
 const currentAfter = readRegister(current);
