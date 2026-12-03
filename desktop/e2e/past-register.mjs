@@ -47,6 +47,7 @@ function seed(workshop, participants) {
 seed(current, currentPeople);
 seed(past, pastPeople);
 
+const pastBytes = readFileSync(registerFile(past));
 const app = await electron.launch({
   args: [root, '--use-mock-keychain'], cwd: root,
   env: {
@@ -54,6 +55,9 @@ const app = await electron.launch({
     ATTENDWELL_TEST: '1', ATTENDWELL_RUNTIME: 'fake', ATTENDWELL_USER_DATA: profile, ATTENDWELL_REGISTERS: registers,
   },
 });
+
+const currentSaved = readRegister(current);
+const pastSaved = readRegister(past);
 
 try {
   const page = await app.firstWindow();
@@ -68,8 +72,6 @@ try {
   await currentRow.waitFor();
   await pastRow.waitFor();
 
-  const currentSaved = readRegister(current);
-  const pastSaved = readRegister(past);
   assert.equal(await currentRow.locator('.row-stat b').textContent(), `${currentSaved.participants.length} names`);
   assert.equal(await currentRow.locator('.row-stat small').textContent(), 'No one here yet');
   assert.equal(await pastRow.locator('.row-stat b').textContent(), `${attended(pastSaved.participants)} of ${pastSaved.participants.length} attended`);
@@ -82,6 +84,85 @@ try {
   const attendance = (people) => `${attended(people)} of ${people.length}`;
   assert.equal(await headline.textContent(), `${attendance(currentSaved.participants)} here`);
   console.log('PASS library discovers both saved workshops and opens the current register with its own attendance');
+
+  const online = page.getByRole('status', { name: 'Check-in: Online', exact: true });
+  const sessionView = () => page.evaluate(() => window.attendwell.sessionView());
+  const showLibrary = async () => {
+    await page.getByRole('button', { name: 'Show all workshops', exact: true }).click();
+    await library.waitFor();
+    await page.waitForFunction(async () => (await window.attendwell.sessionView()).workshopId === null);
+  };
+  const rowFor = (name) => register.getByRole('option').filter({ has: page.getByText(name, { exact: true }) });
+  const assertProjection = async (people, label, readOnly) => {
+    const shown = await register.evaluate((panel) => ({
+      count: panel.querySelector('.reg-count b').textContent,
+      rows: [...panel.querySelectorAll('[data-person]')].map((row) => [
+        row.dataset.person, row.querySelector('.rname b').textContent, row.querySelector('.rchip').textContent,
+      ]).sort(),
+    }));
+    assert.deepEqual(shown, {
+      count: `${attendance(people)} ${readOnly ? 'attended' : 'here'}`,
+      rows: people.map((p) => [p.id, p.name, p.present ? 'Here' : 'Not yet']).sort(),
+    }, `${label}: visible register`);
+  };
+
+  await page.getByRole('button', { name: 'Start check-in', exact: true }).click();
+  await online.waitFor();
+  await page.getByText(/^Open until /).waitFor();
+  const live = (await sessionView()).runtime;
+  assert.equal(live.workshopId, current.id);
+  assert.equal(live.session, 'running');
+  assert.equal(live.tunnel.state, 'online');
+
+  await showLibrary();
+  await pastRow.dblclick();
+  await page.getByRole('status', { name: 'Check-in: Read only', exact: true }).waitFor();
+  await register.getByRole('note').filter({ hasText: /The register is shown as it was saved/ }).waitFor();
+  await assertProjection(pastSaved.participants, 'Past workshop', true);
+  const pastView = await sessionView();
+  assert.equal(pastView.workshopId, past.id);
+  assert.equal(pastView.registerOpen, false);
+  assert.equal(pastView.otherLive, true);
+  assert.deepEqual(pastView.runtime, live);
+
+  const reopen = page.getByRole('button', { name: 'Reopen check-in', exact: true });
+  assert.equal(await reopen.isDisabled(), true);
+  assert.deepEqual(await page.evaluate(() => window.attendwell.sessionAct({ kind: 'start' })), {
+    ok: false, error: "Another workshop's check-in is open. End it first.",
+  });
+  const pastAbsent = pastPeople.find((p) => !p.present);
+  await rowFor(pastAbsent.name).dblclick();
+  assert.equal(await rowFor(pastAbsent.name).getByRole('button', { name: 'Check in', exact: true }).count(), 0);
+  await assertProjection(pastSaved.participants, 'Past workshop after attempted edit', true);
+  assert.deepEqual((await sessionView()).runtime, live);
+  assert.deepEqual(readFileSync(registerFile(past)), pastBytes);
+
+  await showLibrary();
+  await currentRow.dblclick();
+  await online.waitFor();
+  await rowFor(currentPeople[1].name).waitFor();
+  assert.equal((await sessionView()).workshopId, current.id);
+  assert.deepEqual((await sessionView()).runtime, live);
+  await assertProjection(currentSaved.participants, 'Returned current workshop', false);
+
+  const currentAbsent = rowFor(currentPeople[1].name);
+  await currentAbsent.click();
+  await currentAbsent.getByRole('button', { name: 'Check in', exact: true }).click();
+  await currentAbsent.getByText('Here', { exact: true }).waitFor();
+  await assertProjection(currentPeople.map((p) => ({ ...p, present: true })), 'Current workshop after check-in', false);
+
 } finally {
   await app.close();
 }
+
+
+// The stand-in persists its live register on graceful shutdown. Read both files outside Electron.
+const currentAfter = readRegister(current);
+const checkedIn = currentAfter.participants.find((p) => p.id === currentPeople[1].id);
+assert.ok(Number.isFinite(Date.parse(checkedIn?.updatedAt)), 'The new check-in has a saved timestamp');
+assert.deepEqual(currentAfter, {
+  ...currentSaved,
+  participants: [currentPeople[0], { ...currentPeople[1], present: true, updatedAt: checkedIn.updatedAt, version: 2 }],
+});
+assert.deepEqual(readFileSync(registerFile(past)), pastBytes);
+console.log('PASS the past register is read-only while the current check-in runs, and only the current store records the edit');
