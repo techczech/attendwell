@@ -149,7 +149,8 @@ try {
   await currentAbsent.click();
   await currentAbsent.getByRole('button', { name: 'Check in', exact: true }).click();
   await currentAbsent.getByText('Here', { exact: true }).waitFor();
-  await assertProjection(currentPeople.map((p) => ({ ...p, present: true })), 'Current workshop after check-in', false);
+  const currentAfterMark = currentPeople.map((p) => p.id === currentPeople[1].id ? { ...p, present: true } : p);
+  await assertProjection(currentAfterMark, 'Current workshop after check-in', false);
 
 } finally {
   await app.close();
