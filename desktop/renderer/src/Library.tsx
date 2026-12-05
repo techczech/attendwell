@@ -50,10 +50,12 @@ export function Library(p: LibraryProps): JSX.Element {
   // The first row is selected when nothing is, so the details rail always has something to show.
   useEffect(() => { if (selected === null && ids.length > 0) p.onSelect(ids[0]!); }, [selected, ids.join('|')]);
 
-  const move = (delta: number): void => {
+  const move = (delta: number, list?: HTMLDivElement): void => {
     if (ids.length === 0) return;
     const at = selected === null ? -1 : ids.indexOf(selected);
-    p.onSelect(ids[Math.max(0, Math.min(ids.length - 1, at + delta))]!);
+    const next = Math.max(0, Math.min(ids.length - 1, at + delta));
+    p.onSelect(ids[next]!);
+    list?.querySelectorAll<HTMLButtonElement>('button[role="option"]')[next]?.focus();
   };
 
   return (
@@ -108,7 +110,11 @@ export function Library(p: LibraryProps): JSX.Element {
             <div className="empty"><h2>No workshop matches</h2><p>Nothing in the list matches “{query}”.</p></div>
           ) : (
             <div className="scroll" role="listbox" aria-label="Workshops list"
-              onKeyDown={(e) => { if (e.key === 'ArrowDown') { e.preventDefault(); move(1); } else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); } }}>
+              onKeyDown={(e) => {
+                if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+                e.preventDefault();
+                move(e.key === 'ArrowDown' ? 1 : -1, e.currentTarget);
+              }}>
               {sections.map((s) => (
                 <div key={s.key} role="group" aria-label={s.title}>
                   <div className="sec-title">{s.title}</div>
