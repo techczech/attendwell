@@ -152,7 +152,11 @@ export function WorkshopSwitcher(p: SwitcherProps): JSX.Element {
   const onKeyDown = (e: React.KeyboardEvent): void => {
     if (e.key === 'ArrowDown') { e.preventDefault(); setIndex((i) => Math.min(total - 1, i + 1)); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); setIndex((i) => Math.max(0, i - 1)); }
-    else if (e.key === 'Enter') { e.preventDefault(); if (index < rows.length) p.onOpen(rows[index]!.id); else goto[index - rows.length]?.run(); }
+    else if (e.key === 'Enter' && e.target === input.current) {
+      e.preventDefault();
+      if (index < rows.length) p.onOpen(rows[index]!.id);
+      else goto[index - rows.length]?.run();
+    }
     else if (e.key === 'Escape') { e.preventDefault(); p.onClose(); }
   };
   return (

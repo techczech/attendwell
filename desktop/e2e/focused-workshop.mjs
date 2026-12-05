@@ -113,3 +113,19 @@ test('Tab then Enter activates Show all workshops once', async (t) => {
     'Enter on Show all workshops must leave the register once');
   await library.waitFor();
 });
+
+test('Search arrows select the workshop opened by Enter', async (t) => {
+  const { app, page } = await launch(t);
+  const { dialog, input } = await openSwitcher(page);
+  const highlighted = dialog.getByRole('option', { selected: true });
+  await page.keyboard.press('ArrowDown');
+  assert.match(await highlighted.textContent(), /Paper Lanterns/);
+  await page.keyboard.press('ArrowUp');
+  assert.match(await highlighted.textContent(), /Paper Kites/);
+  await page.keyboard.press('ArrowDown');
+  assert.ok(await input.evaluate((field) => field === document.activeElement));
+  await page.keyboard.press('Enter');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual((await calls(app, page)).opened, [lanterns.id], 'Enter in search must request the highlighted workshop once');
+  await page.locator('.toolbar .wt b').filter({ hasText: lanterns.title }).waitFor();
+});
