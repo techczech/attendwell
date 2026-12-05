@@ -31,10 +31,13 @@ const EMPTY: Roster = { participants: [], conflicts: [] };
 const say = (e: unknown, fallback: string): string => (e instanceof OrganiserError || e instanceof Error ? e.message : fallback);
 const fail = (e: unknown, fallback = 'That did not work. Try again.'): { ok: false; error: string } => ({ ok: false, error: say(e, fallback) });
 const OK = { ok: true } as const;
+const SUPERSEDED = { ok: false, error: 'This register is no longer being opened.' } as const;
 
 interface Undo { id: string; wasPresent: boolean }
 
 export class SessionService {
+  private openRequest = 0;
+  private viewRevision = 0;
   private viewing: string | null = null;
   private workshop: WorkshopSummary | null = null;
   private roster: Roster | null = null;
@@ -120,32 +123,55 @@ export class SessionService {
   /** The label typed on the pairing sheet (applied when the iPad pairs). */
   pendingLabel(): string | null { return this.pairLabel; }
 
-  private async loadWorkshop(id: string): Promise<void> {
+  private async findWorkshop(id: string): Promise<WorkshopSummary | null> {
     const all = await this.d.port.workshops.list({ includeArchived: true });
-    this.workshop = [...all.today, ...all.upcoming, ...all.past, ...all.archived].find((x) => x.id === id) ?? null;
+    return [...all.today, ...all.upcoming, ...all.past, ...all.archived].find((x) => x.id === id) ?? null;
+  }
+
+  private async loadWorkshop(id: string): Promise<void> {
+    const revision = this.viewRevision;
+    const workshop = await this.findWorkshop(id);
+    if (this.viewing === id && revision === this.viewRevision) this.workshop = workshop;
   }
 
   /** The workshop whose register the window shows. Read-only until its check-in is open. */
-  async show(id: string): Promise<Result> {
+  async show(id: string, isRequested: () => boolean = () => true): Promise<Result> {
+    const request = ++this.openRequest;
+    const isCurrent = () => request === this.openRequest && !this.disposed && isRequested();
     try {
+      const workshop = await this.findWorkshop(id);
+      if (!isCurrent()) return SUPERSEDED;
+      if (!workshop) return { ok: false, error: 'No such workshop.' };
+      if (this.viewing !== id) await this.closePairing();
+      if (!isCurrent()) return SUPERSEDED;
+
+      const runtime = this.d.port.status.get();
+      const live = runtime.workshopId === id && runtime.session === 'running' && runtime.service.state === 'running';
+      const roster = live ? null : (await this.d.port.readRegister(id)) ?? EMPTY;
+      if (!isCurrent()) return SUPERSEDED;
+
       if (this.viewing !== id) {
-        await this.closePairing();
+        this.viewRevision += 1;
         this.viewing = id; this.roster = null; this.rosterError = null; this.devices = null; this.undo = [];
         this.addressSince = null; this.addressChangedAt = null; this.lastOnlineAt = null; this.failedAt = null; this.closedAt = null; this.lastAddress = null;
         this.client = null; this.clientUrl = null; this.window = null; this.windowError = null;
       }
-      await this.loadWorkshop(id);
+      this.workshop = workshop;
+      if (roster && !this.client) this.roster = roster;
       await this.adopt(this.d.port.status.get());
-      if (!this.client) this.roster = (await this.d.port.readRegister(id)) ?? EMPTY;
+      if (!isCurrent()) return SUPERSEDED;
       this.d.changed();
       return OK;
-    } catch (e) { return fail(e, 'That workshop could not be opened.'); }
+    } catch (e) { return isCurrent() ? fail(e, 'That workshop could not be opened.') : SUPERSEDED; }
   }
 
   /** Leaves the register view (back to the library): check-in, if open, keeps running. */
   async leave(): Promise<void> {
+    const request = ++this.openRequest;
     await this.closePairing();
-    this.viewing = null; this.roster = null; this.devices = null; this.client = null; this.clientUrl = null; this.undo = [];
+    if (request !== this.openRequest) return;
+    this.viewRevision += 1;
+    this.viewing = null; this.workshop = null; this.roster = null; this.devices = null; this.client = null; this.clientUrl = null; this.undo = [];
     this.stopTimer();
     this.d.changed();
   }
@@ -219,12 +245,16 @@ export class SessionService {
   private async afterClose(): Promise<void> {
     this.stopTimer();
     this.client = null; this.clientUrl = null; this.window = null; this.openWindowOnConnect = false; this.windowError = null;
-    if (this.viewing === null) return;
+    const id = this.viewing;
+    if (id === null) return;
+    const revision = this.viewRevision;
     this.closedAt ??= this.iso();
-    this.ended.add(this.viewing);
+    this.ended.add(id);
     this.pairing = IDLE; this.pairLabel = null; this.pairGen += 1;
-    this.roster = (await this.d.port.readRegister(this.viewing)) ?? this.roster ?? EMPTY;
-    await this.loadWorkshop(this.viewing);
+    const roster = await this.d.port.readRegister(id);
+    if (revision !== this.viewRevision || this.client) return;
+    this.roster = roster ?? this.roster ?? EMPTY;
+    await this.loadWorkshop(id);
   }
 
   // ---- polling ----------------------------------------------------------------------------------------------------------------
@@ -244,16 +274,17 @@ export class SessionService {
   async refresh(): Promise<void> {
     const c = this.client;
     if (!c) return;
+    const revision = this.viewRevision;
     const gen = this.pairGen;
     try {
       const [roster, devices] = await Promise.all([c.roster(), c.devices()]);
-      if (c !== this.client) return;
+      if (c !== this.client || revision !== this.viewRevision) return;
       this.roster = roster; this.devices = devices; this.rosterError = null;
       if (roster.window !== undefined) this.window = roster.window;
       // A list read before the code on the sheet was issued does not have it yet: it must not mark that code as gone.
       if (gen === this.pairGen) await this.afterPoll(devices);
     } catch (e) {
-      if (c === this.client) this.rosterError = say(e, 'The register did not answer.');
+      if (c === this.client && revision === this.viewRevision) this.rosterError = say(e, 'The register did not answer.');
     }
     this.d.changed();
   }
@@ -363,10 +394,18 @@ export class SessionService {
   private async change(fn: (c: OrganiserClient) => Promise<Roster>): Promise<Result> {
     const c = this.need();
     if (!c) return { ok: false, error: SessionService.OFFLINE };
+    const revision = this.viewRevision;
     return this.guarded(async () => {
-      try { this.roster = await fn(c); this.rosterError = null; return OK; } catch (e) {
+      try {
+        const roster = await fn(c);
+        if (c === this.client && revision === this.viewRevision) { this.roster = roster; this.rosterError = null; }
+        return OK;
+      } catch (e) {
         // A stale version or a vanished record: show what the register says now, then the plain reason.
-        try { this.roster = await c.roster(); } catch { /* keep what is shown */ }
+        try {
+          const roster = await c.roster();
+          if (c === this.client && revision === this.viewRevision) this.roster = roster;
+        } catch { /* keep what is shown */ }
         return fail(e);
       }
     });
@@ -381,8 +420,9 @@ export class SessionService {
   async mark(id: string, present: boolean): Promise<Result> {
     const p = this.person(id);
     if (!p) return { ok: false, error: 'That person is not in the register.' };
+    const revision = this.viewRevision;
     const r = await this.change((c) => c.setAttendance(id, present, p.version));
-    if (r.ok) this.undo.push({ id, wasPresent: p.present });
+    if (r.ok && revision === this.viewRevision) this.undo.push({ id, wasPresent: p.present });
     return r;
   }
 
@@ -403,15 +443,19 @@ export class SessionService {
   async addPerson(input: { name: string; email: string; markHere: boolean }): Promise<Result> {
     const c = this.need();
     if (!c) return { ok: false, error: SessionService.OFFLINE };
+    const revision = this.viewRevision;
     return this.guarded(async () => {
       try {
         const known = new Set(this.roster?.participants.map((p) => p.id));
         let roster = await c.addParticipant(input.name, input.email.trim());
         if (input.markHere) {
           const added = roster.participants.find((p) => !known.has(p.id));
-          if (added) { roster = await c.setAttendance(added.id, true, added.version); this.undo.push({ id: added.id, wasPresent: false }); }
+          if (added) {
+            roster = await c.setAttendance(added.id, true, added.version);
+            if (c === this.client && revision === this.viewRevision) this.undo.push({ id: added.id, wasPresent: false });
+          }
         }
-        this.roster = roster; this.rosterError = null;
+        if (c === this.client && revision === this.viewRevision) { this.roster = roster; this.rosterError = null; }
         return OK;
       } catch (e) { return fail(e); }
     });
@@ -421,7 +465,13 @@ export class SessionService {
   async reloadRegister(id: string): Promise<void> {
     if (this.viewing !== id) return;
     if (this.client) { await this.refresh(); return; }
-    try { this.roster = (await this.d.port.readRegister(id)) ?? this.roster; await this.loadWorkshop(id); } catch { /* the next open reads it */ }
+    const revision = this.viewRevision;
+    try {
+      const roster = await this.d.port.readRegister(id);
+      if (revision !== this.viewRevision || this.client) return;
+      this.roster = roster ?? this.roster;
+      await this.loadWorkshop(id);
+    } catch { /* the next open reads it */ }
     this.d.changed();
   }
 

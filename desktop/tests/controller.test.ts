@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { getStartedButton } from '../shared/get-started.ts';
 import { SETTING_KEYS } from '../shared/settings-schema.ts';
 import { AppStateFile, readAppState } from '../main/app-state.ts';
-import { Controller, EXAMPLE_DATE, EXAMPLE_TITLE } from '../main/controller.ts';
+import { Controller, EXAMPLE_DATE, EXAMPLE_TITLE, type ControllerDeps } from '../main/controller.ts';
 import { createFakeRuntime } from '../main/fake-runtime.ts';
 import { openSettings } from '../main/settings.ts';
 import type { UpdateSnapshot } from '@app-patterns/updates';
@@ -15,7 +15,7 @@ import { settingsWriteTest } from './fakes.ts';
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
-async function setup() {
+async function setup(onOpen?: ControllerDeps['onOpen']) {
   const base = mkdtempSync(join(tmpdir(), 'aw-ctl-'));
   dirs.push(base);
   const home = join(base, 'home');
@@ -26,7 +26,7 @@ async function setup() {
   const port = createFakeRuntime({ dataRoot: join(home, 'Documents/AttendWell'), now: () => new Date(2026, 9, 30, 12, 0) });
   let changes = 0;
   const ctl = new Controller({
-    port, settings, state, platform: 'mac', version: '1.0.0', home, now: () => new Date(2026, 9, 30, 12, 0),
+    port, settings, state, platform: 'mac', version: '1.0.0', home, onOpen, now: () => new Date(2026, 9, 30, 12, 0),
     updateSnapshot: () => ({ running: '1.0.0' } as UpdateSnapshot), changed: () => { changes += 1; },
   });
   return { base, home, settings, state, port, ctl, changes: () => changes };
@@ -112,6 +112,31 @@ describe('example workshop and the Get started button', () => {
     await s.ctl.setGetStartedHidden(false);
     expect(button(s, s.settings.get<boolean>(SETTING_KEYS.getStartedHidden))).toBe('get-started');
     expect(s.settings.state().changes).toHaveLength(2);
+  });
+});
+
+describe('overlapping workshop opens', () => {
+  test('saves the second requested workshop when the first register finishes last', async () => {
+    const firstEntered = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const s = await setup(async (id) => {
+      if (id === a.id) {
+        firstEntered.resolve();
+        await releaseFirst.promise;
+      }
+    });
+    const a = await s.port.workshops.create({ title: 'Paper Lanterns', date: '2026-10-30' });
+    const b = await s.port.workshops.create({ title: 'Paper Kites', date: '2026-10-30' });
+    const first = s.ctl.openWorkshop(a.id);
+    try {
+      await firstEntered.promise;
+      expect(await s.ctl.openWorkshop(b.id)).toEqual({ ok: true });
+      expect(s.state.get().lastWorkshopId).toBe(b.id);
+    } finally {
+      releaseFirst.resolve();
+      await first;
+    }
+    expect(new AppStateFile(join(s.base, 'userData')).get().lastWorkshopId).toBe(b.id);
   });
 });
 

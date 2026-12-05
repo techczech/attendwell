@@ -46,7 +46,8 @@ export function App(): JSX.Element | null {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [overlay, setOverlay] = useState<Overlay>(null);
   const [searchTick, setSearchTick] = useState(0);
-  const [sv, setSv] = useState<SessionView | null>(null);
+  const [sessionView, setSessionView] = useState<SessionView | null>(null);
+  const sv = sessionView?.workshopId === sessionId ? sessionView : null;
   const [ui, setUiState] = useState<RegisterUi>({ filter: 'all', sort: 'newest', query: '', selectedId: null });
   const [deviceId, setDeviceId] = useState<string | null>(null);
   const [regSearchTick, setRegSearchTick] = useState(0);
@@ -56,7 +57,7 @@ export function App(): JSX.Element | null {
   const [recent, setRecent] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem('aw.recent') ?? '[]') as string[]; } catch { return []; } });
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const started = useRef(false);
-  const pendingWorkshopOpens = useRef(0);
+  const pendingWorkshopOpen = useRef<symbol | null>(null);
   const lastOpenedWorkshopId = useRef<string | null>(null);
 
   useEffect(() => {
@@ -65,8 +66,9 @@ export function App(): JSX.Element | null {
   }, []);
 
   useEffect(() => {
-    void api.sessionView().then(setSv);
-    const off = api.onSession(setSv);
+    let received = false;
+    const off = api.onSession((s) => { received = true; setSessionView(s); });
+    void api.sessionView().then((s) => { if (!received) setSessionView(s); });
     const offQuit = api.onQuitRequested(() => setOverlay({ kind: 'quit' }));
     return () => { off(); offQuit(); };
   }, []);
@@ -126,32 +128,45 @@ export function App(): JSX.Element | null {
   }, []);
 
   const act = useCallback(async (a: SessionAction, okMessage?: string): Promise<string | null> => {
+    if (a.kind !== 'quit' && (pendingWorkshopOpen.current || (lastOpenedWorkshopId.current && lastOpenedWorkshopId.current !== sessionId))) {
+      const error = 'The register is still opening.';
+      flash(error);
+      return error;
+    }
     const r = await api.sessionAct(a);
     if (!r.ok) { flash(r.error); return r.error; }
     if (okMessage) flash(okMessage);
     return null;
-  }, [flash]);
+  }, [flash, sessionId]);
   /** Like `act`, for sheets that show the reason themselves. */
   const actQuiet = useCallback(async (a: SessionAction): Promise<string | null> => {
+    if (pendingWorkshopOpen.current || (lastOpenedWorkshopId.current && lastOpenedWorkshopId.current !== sessionId)) return 'The register is still opening.';
     const r = await api.sessionAct(a);
     return r.ok ? null : r.error;
-  }, []);
+  }, [sessionId]);
   const showAll = useCallback(() => {
     setOverlay(null);
-    if (view === 'session') void api.sessionAct({ kind: 'leave' });
+    if (view === 'session' || pendingWorkshopOpen.current) void api.sessionAct({ kind: 'leave' });
+    pendingWorkshopOpen.current = null;
     setView('library');
   }, [view]);
   const open = useCallback(async (id: string) => {
     setOverlay(null);
-    pendingWorkshopOpens.current += 1;
+    const request = Symbol();
+    pendingWorkshopOpen.current = request;
     try {
       const r = await api.openWorkshop(id);
-      if (!r.ok) { flash(r.error); return; }
+      if (pendingWorkshopOpen.current !== request) return false;
+      if (!r.ok) { flash(r.error); return false; }
       lastOpenedWorkshopId.current = id;
       setSessionId(id);
       setView('session');
+      return true;
+    } catch (e) {
+      if (pendingWorkshopOpen.current === request) flash(e instanceof Error ? e.message : 'That workshop could not be opened.');
+      return false;
     } finally {
-      pendingWorkshopOpens.current -= 1;
+      if (pendingWorkshopOpen.current === request) pendingWorkshopOpen.current = null;
     }
   }, [flash]);
 
@@ -190,7 +205,8 @@ export function App(): JSX.Element | null {
   }, [closeSheet, flash]);
   /** From the library, the selected workshop opens first, so the list goes to the workshop on screen. */
   const withWorkshop = useCallback(async (then: () => void): Promise<void> => {
-    if (view === 'library' && selectedId) { await open(selectedId); }
+    if (view === 'library' && selectedId && !await open(selectedId)) return;
+    if (pendingWorkshopOpen.current) return;
     then();
   }, [view, selectedId, open]);
 
@@ -199,7 +215,7 @@ export function App(): JSX.Element | null {
     const def = registry.byId(id);
     if (!def) return;
     // Menu, shortcut and button events can arrive before the new workshop is on screen.
-    if (id === 'register.print' && (pendingWorkshopOpens.current > 0
+    if (id === 'register.print' && (pendingWorkshopOpen.current !== null
       || (view === 'session' && (sv?.workshopId !== sessionId || (lastOpenedWorkshopId.current && lastOpenedWorkshopId.current !== sessionId))))) {
       flash('The register is still opening.');
       return;
@@ -324,7 +340,12 @@ export function App(): JSX.Element | null {
               onDismissHold: (id) => void act({ kind: 'dismiss-hold', id }), onChooseFolder: () => void api.chooseFolder().then((p) => { if (p) void api.setRegistersFolder(p); }),
               onPasteNames: () => run('names.paste'), onImportNames: () => run('names.import'), onImportRecovery: () => run('ipad.import-recovery'),
             }} />
-        ) : null
+        ) : (
+          <div className="toolbar">
+            <button type="button" className="btn" onClick={showAll}>Show all workshops</button>
+            <span role="status">Opening register…</span>
+          </div>
+        )
       )}
       {view === 'first-run' ? null : <StatusBar left={statusLeft} version={snap.version} update={snap.update} actions={actions} notice={notice} chip={view === 'session' && sv ? statusChip(sv.phase) : null} />}
 

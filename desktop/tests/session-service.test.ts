@@ -1,7 +1,7 @@
 // The live session against the fake runtime and the fake organiser client: start, the register, pairing, devices, trouble and recovery,
 // a new address, end, reopen, quit, and read-only views of other workshops.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Resvg } from '@resvg/resvg-js';
@@ -584,6 +584,90 @@ describe('check-in on the iPad (the participant window)', () => {
 });
 
 describe('other workshops', () => {
+  test('keeps the second workshop roster when the first register read finishes last', async () => {
+    const s = await setup();
+    const firstEntered = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const readRegister = s.rt.readRegister;
+    s.rt.readRegister = async (id) => {
+      if (id === s.today.id) {
+        firstEntered.resolve();
+        await releaseFirst.promise;
+      }
+      return readRegister(id);
+    };
+    const first = s.svc.show(s.today.id);
+    try {
+      await firstEntered.promise;
+      expect(await s.svc.show(s.past.id)).toEqual({ ok: true });
+      expect(s.svc.view()).toMatchObject({ workshopId: s.past.id, phase: 'past', roster: names });
+    } finally {
+      releaseFirst.resolve();
+      await first;
+    }
+    expect(s.svc.view()).toMatchObject({ workshopId: s.past.id, phase: 'past', roster: names });
+  });
+  test('keeps a past register read-only when a live open and check-in finish late', async () => {
+    const s = await setup();
+    await online(s);
+    const live = s.rt.status.get();
+    const pastFile = join(s.rt.workshopFolder(s.past.id), 'register.json');
+    const pastBytes = readFileSync(pastFile);
+
+    const marking = Promise.withResolvers<void>();
+    const releaseMark = Promise.withResolvers<void>();
+    const register = s.rt.fake.register(s.today.id);
+    const setAttendance = register.setAttendance.bind(register);
+    register.setAttendance = async (...args) => {
+      const roster = await setAttendance(...args);
+      marking.resolve();
+      await releaseMark.promise;
+      return roster;
+    };
+
+    const opening = Promise.withResolvers<void>();
+    const releaseOpen = Promise.withResolvers<void>();
+    const list = s.rt.workshops.list;
+    let held = false;
+    s.rt.workshops.list = async (opts) => {
+      const workshops = await list(opts);
+      if (!held) {
+        held = true;
+        opening.resolve();
+        await releaseOpen.promise;
+      }
+      return workshops;
+    };
+    const pastView = { workshopId: s.past.id, phase: 'past', registerOpen: false, otherLive: true, roster: names };
+
+    const mark = s.svc.mark('p1', true);
+    const first = s.svc.show(s.today.id);
+    try {
+      await Promise.all([marking.promise, opening.promise]);
+      expect(await s.svc.show(s.past.id)).toEqual({ ok: true });
+      expect(s.svc.view()).toMatchObject(pastView);
+      releaseOpen.resolve();
+      await first;
+      expect(s.svc.view()).toMatchObject(pastView);
+    } finally {
+      releaseOpen.resolve();
+      releaseMark.resolve();
+      await Promise.all([mark, first]);
+    }
+
+    expect(await mark).toEqual({ ok: true });
+    expect(s.svc.view()).toMatchObject({ ...pastView, canUndo: false });
+    expect(s.rt.status.get()).toEqual(live);
+    expect(s.rt.fake.starts()).toBe(1);
+
+    expect(await s.svc.show(s.today.id)).toEqual({ ok: true });
+    await s.svc.refresh();
+    expect(s.svc.view().roster?.participants.find((p) => p.id === 'p1')).toMatchObject({ present: true, version: 1 });
+    expect((await s.svc.end()).ok).toBe(true);
+    const saved: Roster = JSON.parse(readFileSync(join(s.rt.workshopFolder(s.today.id), 'register.json'), 'utf8'));
+    expect(saved.participants.find((p) => p.id === 'p1')).toMatchObject({ present: true, version: 1 });
+    expect(readFileSync(pastFile)).toEqual(pastBytes);
+  });
   test('a past workshop is read-only from the library, with no connection to the register', async () => {
     const s = await setup();
     await s.svc.show(s.past.id);
