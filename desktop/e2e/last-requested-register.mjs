@@ -1,11 +1,12 @@
 // Hidden Electron fixture. From desktop: bun run build && node e2e/last-requested-register.mjs <scratch>.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright-core';
 
 const root = resolve(import.meta.dirname, '..');
 assert.ok(process.argv[2], 'Pass a private scratch directory');
+const lateFailure = process.argv.includes('--late-failure') ? 'The first workshop register could not be read.' : null;
 const run = mkdtempSync(join(resolve(process.argv[2]), 'last-register-'));
 const home = join(run, 'home');
 const profile = join(run, 'profile');
@@ -45,7 +46,7 @@ try {
   const register = page.getByRole('region', { name: 'Register', exact: true });
   await row(lanterns).waitFor();
 
-  await app.evaluate(({ ipcMain, BrowserWindow }, firstId) => {
+  await app.evaluate(({ ipcMain, BrowserWindow }, { firstId, lateFailure }) => {
     if (BrowserWindow.getAllWindows().some((window) => window.isVisible())) throw new Error('Test window must be hidden');
     const channel = 'attendwell:open-workshop';
     const handle = ipcMain._invokeHandlers.get(channel);
@@ -59,10 +60,11 @@ try {
       if (id === firstId) {
         held.resolve(result);
         await released.promise;
+        if (lateFailure) return { ok: false, error: lateFailure };
       }
       return result;
     });
-  }, lanterns.id);
+  }, { firstId: lanterns.id, lateFailure });
 
   await row(lanterns).dblclick();
   assert.deepEqual(await app.evaluate(() => globalThis.openRace.held.promise), { ok: true });
@@ -78,7 +80,13 @@ try {
   assert.equal(await title.textContent(), kites.title, 'The late first reply must not replace the second workshop title');
   assert.equal(await register.getByText(kites.person, { exact: true }).count(), 1);
   assert.equal(await register.getByText(lanterns.person, { exact: true }).count(), 0);
-  console.log('PASS the clickable library keeps the second register when the first open replies last');
+  assert.equal(JSON.parse(readFileSync(join(profile, 'app-state.json'), 'utf8')).lastWorkshopId, kites.id);
+  if (lateFailure) {
+    assert.equal(await page.getByText(lateFailure, { exact: true }).count(), 0, 'A superseded open failure must stay off the status bar');
+    console.log('PASS a late failure leaves the second register open without an error notice');
+  } else {
+    console.log('PASS the clickable library keeps the second register when the first open replies last');
+  }
 } finally {
   await app.close();
 }
