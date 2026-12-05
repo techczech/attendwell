@@ -77,21 +77,47 @@ try {
   assert.equal(await pastRow.locator('.row-stat b').textContent(), `${attended(pastSaved.participants)} of ${pastSaved.participants.length} attended`);
   await pastRow.getByText('Finished', { exact: true }).waitFor();
 
-  await currentRow.dblclick();
-  await page.getByRole('button', { name: 'Start check-in', exact: true }).waitFor();
-  const register = page.getByRole('region', { name: 'Register', exact: true });
-  const headline = register.locator('.reg-count b');
-  const attendance = (people) => `${attended(people)} of ${people.length}`;
-  assert.equal(await headline.textContent(), `${attendance(currentSaved.participants)} here`);
-  console.log('PASS library discovers both saved workshops and opens the current register with its own attendance');
-
-  const online = page.getByRole('status', { name: 'Check-in: Online', exact: true });
   const sessionView = () => page.evaluate(() => window.attendwell.sessionView());
   const showLibrary = async () => {
     await page.getByRole('button', { name: 'Show all workshops', exact: true }).click();
     await library.waitFor();
     await page.waitForFunction(async () => (await window.attendwell.sessionView()).workshopId === null);
   };
+  const search = page.getByRole('textbox', { name: 'Search workshops' });
+  const detailsTitle = page.getByRole('complementary', { name: 'Details' }).locator('.panel-head > span').first();
+  await search.focus();
+  // Tab through the toolbar and filters into the list without selecting a row by mouse.
+  for (let i = 0; i < 12 && !await currentRow.evaluate((row) => row === document.activeElement); i++) {
+    await page.keyboard.press('Tab');
+  }
+  assert.equal(await currentRow.evaluate((row) => row === document.activeElement), true, 'Tab reaches the current workshop');
+  await page.keyboard.press('ArrowDown');
+  await library.getByRole('option', { selected: true }).filter({ hasText: past.title }).waitFor();
+  const selectionAfterArrow = {
+    focused: await library.locator('[role="option"]:focus .row-title b').textContent(),
+    highlighted: await library.getByRole('option', { selected: true }).locator('.row-title b').textContent(),
+    details: await detailsTitle.textContent(),
+  };
+  await page.keyboard.press('Enter');
+  const register = page.getByRole('region', { name: 'Register', exact: true });
+  await register.waitFor();
+  const opened = (await sessionView()).workshopId;
+  const visibleParticipant = await register.locator('.rname b').first().textContent();
+  assert.deepEqual({ ...selectionAfterArrow, opened, visibleParticipant }, {
+    focused: past.title, highlighted: past.title, details: past.title, opened: past.id,
+    visibleParticipant: pastSaved.participants[0].name,
+  }, 'ArrowDown and Enter open the highlighted workshop from a focused library row');
+  console.log('PASS ArrowDown moves focus, highlight and details together, and Enter opens that register');
+  await showLibrary();
+
+  await currentRow.dblclick();
+  await page.getByRole('button', { name: 'Start check-in', exact: true }).waitFor();
+  const headline = register.locator('.reg-count b');
+  const attendance = (people) => `${attended(people)} of ${people.length}`;
+  assert.equal(await headline.textContent(), `${attendance(currentSaved.participants)} here`);
+  console.log('PASS library discovers both saved workshops and opens the current register with its own attendance');
+
+  const online = page.getByRole('status', { name: 'Check-in: Online', exact: true });
   const rowFor = (name) => register.getByRole('option').filter({ has: page.getByText(name, { exact: true }) });
   const assertProjection = async (people, label, readOnly) => {
     const shown = await register.evaluate((panel) => ({
