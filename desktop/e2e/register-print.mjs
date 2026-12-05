@@ -94,62 +94,241 @@ async function printWebRegister(path) {
 
 const pdfText = (path) => execFileSync('pdftotext', ['-layout', path, '-'], { encoding: 'utf8' });
 
-const app = await electron.launch({
-  args: [root, '--use-mock-keychain'], cwd: root,
+const launch = (profile, { args = [], seedNames = false } = {}) => electron.launch({
+  args: [...args, root, '--use-mock-keychain'], cwd: root,
   env: {
-    ...process.env, HOME: home, CFFIXED_USER_HOME: home, ELECTRON_RUN_AS_NODE: '',
-    ATTENDWELL_TEST: '1', ATTENDWELL_RUNTIME: 'fake', ATTENDWELL_USER_DATA: join(run, 'profile'), ATTENDWELL_REGISTERS: registers,
+    PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: home, CFFIXED_USER_HOME: home, ELECTRON_RUN_AS_NODE: '',
+    ATTENDWELL_TEST: '1', ATTENDWELL_RUNTIME: 'fake', ATTENDWELL_USER_DATA: profile, ATTENDWELL_REGISTERS: registers,
+    ATTENDWELL_SEED_NAMES: seedNames ? '1' : '0',
   },
 });
+
+// Install this before the application entry point, so startup cannot win the race to invoke open.
+function installOpenGate(holdReply) {
+  const { ipcMain } = require('electron');
+  const register = ipcMain.handle;
+  ipcMain.handle = function (channel, handle) {
+    if (channel !== 'attendwell:open-workshop') return register.call(this, channel, handle);
+    ipcMain.handle = register;
+    return register.call(this, channel, async (event, id) => {
+      if (globalThis.printOpenGate) return handle(event, id);
+      const result = holdReply ? await handle(event, id) : undefined;
+      await new Promise((release) => { globalThis.printOpenGate = { id, release }; });
+      return holdReply ? result : handle(event, id);
+    });
+  };
+}
+
+function launchWithOpenHeld(profile, { holdReply = false, seedNames = false } = {}) {
+  const gateScript = join(run, holdReply ? 'hold-open-reply.cjs' : 'hold-open-request.cjs');
+  writeFileSync(gateScript, `(${installOpenGate})(${holdReply});\n`);
+  return launch(profile, { args: ['-r', gateScript], seedNames });
+}
+
+async function waitForOpen(app) {
+  const deadline = Date.now() + 6000;
+  while (Date.now() < deadline) {
+    const id = await app.evaluate(() => globalThis.printOpenGate?.id ?? null);
+    if (id !== null) return id;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  throw new Error('Renderer did not invoke attendwell:open-workshop before the deadline');
+}
+
+const nativePrint = (app, click = false) => app.evaluate(({ Menu, BrowserWindow }, click) => {
+  const item = Menu.getApplicationMenu().items.find((m) => m.label === 'Session')
+    ?.submenu.items.find((entry) => entry.label === 'Print the register…');
+  if (click && item?.enabled) item.click(item, BrowserWindow.getAllWindows()[0], {});
+  return item ? { enabled: item.enabled, accelerator: item.accelerator } : null;
+}, click);
+async function expectNativeAvailability(app, enabled) {
+  const deadline = Date.now() + 6000;
+  while (Date.now() < deadline) {
+    if ((await nativePrint(app))?.enabled === enabled) return;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  throw new Error(`Session print menu did not become enabled=${enabled}`);
+}
+
+const stubPrint = (page) => page.evaluate(() => {
+  window.printCalls = [];
+  window.print = () => {
+    window.printCalls.push(document.querySelector('.register-print')?.textContent);
+  };
+});
+const calls = (page) => page.evaluate(() => window.printCalls);
+const waitForCalls = (page, n) => page.waitForFunction((count) => window.printCalls.length >= count, n);
+const assertHidden = async (app) => {
+  assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => w.isVisible())), false);
+};
+const openPrintPalette = async (page) => {
+  await page.keyboard.press('Meta+Shift+P');
+  const palette = page.getByRole('dialog', { name: 'Command palette' });
+  await palette.getByRole('textbox').fill('Print the register');
+  return palette.getByRole('option', { name: /Print the register/ });
+};
+const printButtonIn = (page) => page.getByRole('button', { name: 'Print', exact: true });
+const noticeIn = (page) => page.locator('.statusbar .notice');
+
+async function registerState(page, id) {
+  const file = join(registers, id, 'register.json');
+  const screen = page.getByRole('region', { name: 'Register', exact: true });
+  return {
+    register: await page.evaluate(async () => {
+      const { roster, workshopId } = await window.attendwell.sessionView();
+      return { workshopId, participants: roster.participants, conflicts: roster.conflicts, recent: localStorage.getItem('aw.recent') };
+    }),
+    bytes: readFileSync(file),
+    mtime: statSync(file).mtimeMs,
+    selected: await screen.locator('.rrow[aria-selected=true]').getAttribute('data-person'),
+    filter: await screen.getByRole('button', { pressed: true }).textContent(),
+    query: await page.getByRole('textbox', { name: /search people/i }).inputValue(),
+  };
+}
+
+async function createFirstWorkshop(page, title) {
+  await page.getByText('Set up AttendWell', { exact: true }).click();
+  await page.getByText('Continue', { exact: true }).click();
+  await page.locator('#wf-title').fill(title);
+  await page.getByRole('button', { name: 'Create workshop' }).click();
+}
+
+async function checkAutomaticReopen() {
+  const profile = join(run, 'reopen-profile');
+  mkdirSync(profile);
+  writeFileSync(join(profile, 'app-state.json'), JSON.stringify({
+    version: 1, setupDone: true, lastWorkshopId: workshop.id,
+  }));
+  writeFileSync(join(profile, 'settings.json'), JSON.stringify({
+    format: 'bridle-settings', version: 2, app: 'attendwell',
+    settings: { 'general.openLastWorkshop': true }, keys: {}, changes: [],
+  }));
+  const app = await launchWithOpenHeld(profile);
+  try {
+    const page = await app.firstWindow();
+    page.setDefaultTimeout(6000);
+    await assertHidden(app);
+    await stubPrint(page);
+    assert.equal(await waitForOpen(app), workshop.id, 'Startup must open the saved workshop through IPC');
+    assert.equal(await page.evaluate(async () => (await window.attendwell.sessionView()).workshopId), null);
+    assert.equal(await page.locator('.register-print').count(), 0);
+    await expectNativeAvailability(app, false);
+    assert.deepEqual(await nativePrint(app), { enabled: false, accelerator: 'Cmd+Alt+P' });
+    await page.keyboard.press('Meta+Alt+p');
+    assert.deepEqual(await calls(page), [], 'The shortcut cannot print while automatic reopen is held');
+    await noticeIn(page).filter({ hasText: /^The register is still opening\.$/ }).waitFor();
+    await app.evaluate(() => globalThis.printOpenGate.release());
+
+    await page.getByRole('region', { name: 'Register', exact: true }).getByText('Pending Cloud', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(async () => (await window.attendwell.sessionView()).workshopId), workshop.id);
+    await expectNativeAvailability(app, true);
+    await page.keyboard.press('Meta+Alt+p');
+    await waitForCalls(page, 1);
+    const printed = await calls(page);
+    assert.equal(printed.length, 1);
+    assert.match(printed[0], /Session fictional-print.*Pending Cloud/s);
+    assert.doesNotMatch(printed[0], /fictional-second|Different Workshop/);
+    await assertHidden(app);
+    console.log('PASS automatic reopen refuses print before the saved workshop loads and prints its register once after release');
+  } finally {
+    await app.close();
+  }
+}
+
+async function checkFirstRunHandOff() {
+  const title = 'Fictional First Print Lab';
+  const app = await launchWithOpenHeld(join(run, 'seeded-first-run'), { holdReply: true, seedNames: true });
+  try {
+    const page = await app.firstWindow();
+    page.setDefaultTimeout(6000);
+    await assertHidden(app);
+    await stubPrint(page);
+    await createFirstWorkshop(page, title);
+    const id = await waitForOpen(app);
+    const loaded = await page.evaluate(async () => {
+      const { workshopId, roster } = await window.attendwell.sessionView();
+      return { workshopId, names: roster?.participants.map((person) => person.name) };
+    });
+    assert.equal(loaded.workshopId, id);
+    assert.ok(loaded.names?.includes('Aisha Rahman'), 'The real open loaded the fictional seed before its reply was released');
+    await page.getByRole('heading', { name: 'Create your first workshop' }).waitFor();
+    const button = printButtonIn(page);
+    assert.equal(await button.count(), 0, 'The wizard has no register Print button while the open reply is held');
+    assert.equal(await page.locator('.register-print').count(), 0);
+    await expectNativeAvailability(app, false);
+
+    // Leave the form field so the normal command handler receives the print chord.
+    await page.evaluate(() => {
+      document.activeElement.blur();
+      window.addEventListener('keydown', (event) => {
+        if (event.code === 'KeyP') window.printKeyHandled = event.defaultPrevented;
+      });
+    });
+    await page.keyboard.press('Meta+Alt+p');
+    assert.equal(await page.evaluate(() => window.printKeyHandled), true);
+    assert.deepEqual(await calls(page), [], 'The first-run shortcut cannot dispatch a print');
+
+    const command = await openPrintPalette(page);
+    assert.equal(await command.getAttribute('aria-disabled'), 'true');
+    assert.match(await command.textContent(), /Finish setting up first\./);
+    await page.keyboard.press('Enter');
+    assert.deepEqual(await calls(page), [], 'The first-run palette command cannot dispatch a print');
+    await page.keyboard.press('Escape');
+
+    // A command already on its way from the main process still has to be refused by the renderer.
+    await page.evaluate(() => {
+      window.attendwell.onCommand((id) => { if (id === 'register.print') window.receivedPrintCommand = true; });
+    });
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('attendwell:command', 'register.print'));
+    await page.waitForFunction(() => window.receivedPrintCommand === true);
+    assert.deepEqual(await calls(page), [], 'An in-flight print command cannot dispatch during first run');
+
+    await app.evaluate(() => globalThis.printOpenGate.release());
+    await page.getByRole('region', { name: 'Register', exact: true }).getByText('Aisha Rahman', { exact: true }).waitFor();
+    await expectNativeAvailability(app, true);
+    assert.equal(await button.isEnabled(), true);
+    await button.click();
+    await waitForCalls(page, 1);
+    const printed = await calls(page);
+    assert.equal(printed.length, 1);
+    assert.ok(printed[0].includes(title));
+    assert.ok(printed[0].includes(`Session ${id}`));
+    for (const name of loaded.names) assert.ok(printed[0].includes(name), `Missing seeded row ${name}`);
+    assert.doesNotMatch(printed[0], /Pending Cloud|Different Workshop/);
+    await assertHidden(app);
+    console.log('PASS first run refuses the shortcut and command with no Print button while the open reply is held, then prints the seeded register once');
+  } finally {
+    await app.close();
+  }
+}
+
+await checkAutomaticReopen();
+await checkFirstRunHandOff();
+const app = await launch(join(run, 'profile'));
 
 try {
   const page = await app.firstWindow();
   page.setDefaultTimeout(6000);
-  await page.getByText('Set up AttendWell', { exact: true }).click();
-  await page.getByText('Continue', { exact: true }).click();
-  await page.locator('#wf-title').fill('Fictional Setup Workshop');
-  await page.getByRole('button', { name: 'Create workshop' }).click();
+  await assertHidden(app);
+  await stubPrint(page);
+  await createFirstWorkshop(page, 'Fictional Setup Workshop');
   await page.getByRole('button', { name: 'Start check-in' }).waitFor();
   const chooseWorkshop = async (title) => {
     await page.keyboard.press('Meta+Shift+K');
     await page.getByRole('dialog', { name: 'Go to workshop' }).getByText(title, { exact: true }).click();
   };
-  // Install the destination before dispatching any print command. It never reaches the OS.
-  await page.evaluate(() => {
-    window.printCalls = [];
-    window.print = () => {
-      window.printCalls.push(document.querySelector('.register-print')?.textContent);
-    };
-  });
-  const nativePrint = (click = false) => app.evaluate(({ Menu, BrowserWindow }, click) => {
-    const item = Menu.getApplicationMenu().items.find((m) => m.label === 'Session')
-      ?.submenu.items.find((entry) => entry.label === 'Print the register…');
-    if (click && item?.enabled) item.click(item, BrowserWindow.getAllWindows()[0], {});
-    return item ? { enabled: item.enabled, accelerator: item.accelerator } : null;
-  }, click);
-  const expectNativeAvailability = (enabled) => app.evaluate(async ({ Menu }, enabled) => {
-    const deadline = Date.now() + 6000;
-    while (Date.now() < deadline) {
-      const item = Menu.getApplicationMenu().items.find((m) => m.label === 'Session')
-        ?.submenu.items.find((entry) => entry.label === 'Print the register…');
-      if (item?.enabled === enabled) return;
-      await new Promise((resolve) => setTimeout(resolve, 15));
-    }
-    throw new Error(`Session print menu did not become enabled=${enabled}`);
-  }, enabled);
-  const openPrintPalette = async () => {
-    await page.keyboard.press('Meta+Shift+P');
-    const palette = page.getByRole('dialog', { name: 'Command palette' });
-    await palette.getByRole('textbox').fill('Print the register');
-    return palette.getByRole('option', { name: /Print the register/ });
-  };
-  const printButton = page.getByRole('button', { name: 'Print', exact: true });
-  const notice = page.locator('.statusbar .notice');
+  const printButton = printButtonIn(page);
+  const notice = noticeIn(page);
   assert.equal(await printButton.isDisabled(), true);
   assert.equal(await printButton.getAttribute('title'), 'The register has no people yet.');
-  assert.deepEqual(await nativePrint(), { enabled: false, accelerator: 'Cmd+Alt+P' });
-  assert.equal(await (await openPrintPalette()).getAttribute('aria-disabled'), 'true');
+  await expectNativeAvailability(app, false);
+  assert.deepEqual(await nativePrint(app), { enabled: false, accelerator: 'Cmd+Alt+P' });
+  assert.equal(await (await openPrintPalette(page)).getAttribute('aria-disabled'), 'true');
   await page.keyboard.press('Escape');
+  await page.keyboard.press('Meta+Alt+p');
+  await notice.filter({ hasText: /^Print the register…: The register has no people yet\.$/ }).waitFor();
+  assert.deepEqual(await calls(page), [], 'The empty first workshop cannot dispatch a print');
+  console.log('PASS a separate empty first workshop refuses print after setup has finished');
   await chooseWorkshop(workshop.title);
 
   const screen = page.getByRole('region', { name: 'Register', exact: true });
@@ -182,52 +361,68 @@ try {
   await screen.getByRole('button', { name: 'Newest arrivals first' }).click();
   await screen.getByRole('menuitemradio', { name: 'Name A–Z' }).click();
   await assertRows([['Cancel Cloud', 'Cancelled'], ['Pending Cloud', 'Not yet'], ['Walkin Cloud', 'Walk-in']]);
-  assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => w.isVisible())), false);
+  await assertHidden(app);
   console.log('PASS print projection follows the past register’s search, tab, sort and statuses');
 
-  const calls = () => page.evaluate(() => window.printCalls);
-  const waitForCalls = (n) => page.waitForFunction((count) => window.printCalls.length === count, n);
   assert.equal(await print.locator('.print-summary').textContent(), '3 of 4 shown · All · search “cloud” · Whole register: 1 of 3 attended');
   const prior = await print.textContent();
-  const printCommand = await openPrintPalette();
+  const printCommand = await openPrintPalette(page);
   assert.equal(await printCommand.getAttribute('aria-disabled'), 'false');
   await printCommand.click();
-  await waitForCalls(1);
+  await waitForCalls(page, 1);
 
   // Print is rebindable and the displaced shortcut respects typing focus.
   await search.focus();
   await page.keyboard.press('Meta+Alt+p');
-  assert.deepEqual(await calls(), [prior]);
+  assert.deepEqual(await calls(page), [prior]);
   await search.blur();
   await page.keyboard.press('Meta+p');
-  assert.deepEqual(await calls(), [prior]);
+  assert.deepEqual(await calls(page), [prior]);
   await page.keyboard.press('Meta+Alt+p');
-  await waitForCalls(2);
-  assert.deepEqual(await nativePrint(true), { enabled: true, accelerator: 'Cmd+Alt+P' });
-  await waitForCalls(3);
+  await waitForCalls(page, 2);
+  assert.deepEqual(await nativePrint(app, true), { enabled: true, accelerator: 'Cmd+Alt+P' });
+  await waitForCalls(page, 3);
   await printButton.click();
-  await waitForCalls(4);
-  assert.deepEqual(await calls(), [prior, prior, prior, prior]);
+  await waitForCalls(page, 4);
+  assert.deepEqual(await calls(page), [prior, prior, prior, prior]);
 
   await search.fill('Nobody In This Fixture');
   await assertRows([]);
   assert.equal(await printButton.isDisabled(), true);
   assert.equal(await printButton.getAttribute('title'), 'Nobody matches this filter or search.');
-  await expectNativeAvailability(false);
-  assert.equal(await (await openPrintPalette()).getAttribute('aria-disabled'), 'true');
+  await expectNativeAvailability(app, false);
+  assert.equal(await (await openPrintPalette(page)).getAttribute('aria-disabled'), 'true');
   await page.keyboard.press('Escape');
   await search.blur();
   await page.keyboard.press('Meta+Alt+p');
   await notice.filter({ hasText: /^Print the register…: Nobody matches this filter or search\.$/ }).waitFor();
-  assert.equal((await calls()).length, 4);
+  assert.equal((await calls(page)).length, 4);
   await search.fill('cloud');
   await assertRows([['Cancel Cloud', 'Cancelled'], ['Pending Cloud', 'Not yet'], ['Walkin Cloud', 'Walk-in']]);
-  await expectNativeAvailability(true);
+  await expectNativeAvailability(app, true);
+
+  await screen.getByRole('button', { name: 'Here', exact: true }).click();
+  await assertRows([['Walkin Cloud', 'Walk-in']]);
+  await screen.getByText('Walkin Cloud', { exact: true }).click();
+  const before = await registerState(page, workshop.id);
+  assert.equal(before.register.workshopId, workshop.id);
+  assert.equal(before.selected, 'manual-walkin');
+  assert.equal(before.filter, 'Here');
+  assert.equal(before.query, 'cloud');
+  await printButton.click();
+  await waitForCalls(page, 5);
+  const beforeSwitch = await calls(page);
+  assert.equal(beforeSwitch.length, 5);
+  assert.match(beforeSwitch.at(-1), /Session fictional-print.*Here.*search “cloud”.*Walkin Cloud/s);
+  assert.doesNotMatch(beforeSwitch.at(-1), /Cancel Cloud|Pending Cloud|Held Moon|Different Workshop/);
+  assert.deepEqual(await registerState(page, workshop.id), before, 'Stubbed print preserves register bytes, selection, filter and search');
+  console.log('PASS stubbed print preserves register bytes, mtime, selection, filter and search');
 
   // Hold a switch before the main process changes its session. The visible old register is still behind the picker.
   await app.evaluate(({ ipcMain }, targetId) => {
     const channel = 'attendwell:open-workshop';
     const handle = ipcMain._invokeHandlers.get(channel);
+    if (!handle) throw new Error('Missing open-workshop IPC handler');
     let started;
     globalThis.printSwitchStarted = new Promise((resolve) => { started = resolve; });
     ipcMain.removeHandler(channel);
@@ -238,24 +433,28 @@ try {
   }, secondWorkshop.id);
   await chooseWorkshop(secondWorkshop.title);
   await app.evaluate(() => globalThis.printSwitchStarted);
+  assert.equal(await print.locator('h1').textContent(), workshop.title);
+  assert.match(await print.textContent(), /Session fictional-print.*Walkin Cloud/s);
   const opening = notice.filter({ hasText: /^The register is still opening\.$/ });
   await search.blur();
   await page.keyboard.press('Meta+Alt+p');
+  assert.deepEqual(await calls(page), beforeSwitch, 'The shortcut cannot print the old workshop while a switch is pending');
   await opening.waitFor();
-  assert.equal((await calls()).length, 4, 'The shortcut cannot print the old workshop while a switch is pending');
   await opening.waitFor({ state: 'hidden' });
   await printButton.click();
+  assert.deepEqual(await calls(page), beforeSwitch, 'The button cannot print the old workshop while a switch is pending');
   await opening.waitFor();
-  assert.equal((await calls()).length, 4, 'The button cannot print the old workshop while a switch is pending');
   await app.evaluate(() => globalThis.finishPrintSwitch());
 
   await screen.getByText(secondPerson.name, { exact: true }).waitFor();
   await assertRows([[secondPerson.name, 'Not yet']]);
-  await expectNativeAvailability(true);
-  assert.deepEqual(await nativePrint(true), { enabled: true, accelerator: 'Cmd+Alt+P' });
-  await waitForCalls(5);
-  const second = (await calls()).at(-1);
-  assert.match(second, /Fictional Ink Lab.*Different Workshop/s);
+  await expectNativeAvailability(app, true);
+  assert.deepEqual(await nativePrint(app, true), { enabled: true, accelerator: 'Cmd+Alt+P' });
+  await waitForCalls(page, 6);
+  const afterSwitch = await calls(page);
+  assert.equal(afterSwitch.length, 6);
+  const second = afterSwitch.at(-1);
+  assert.match(second, /Fictional Ink Lab.*Session fictional-second.*Different Workshop/s);
   assert.doesNotMatch(second, /Fictional Paper Lab|Cancel Cloud|Walkin Cloud|Pending Cloud|Held Moon/);
   const rebound = await page.evaluate(() => window.attendwell.rebind('register.print', '⌘⌥⇧P'));
   assert.equal(rebound.ok, true, 'the print shortcut can be rebound');
@@ -265,8 +464,8 @@ try {
     await screen.getByText(longPeople[0].name, { exact: true }).waitFor();
     const closedPrint = screen.locator('.reg-banner.summary').getByRole('button', { name: 'Print', exact: true });
     await closedPrint.click();
-    await waitForCalls(6);
-    assert.match((await calls()).at(-1), /Fictional Pagination Lab.*Invented Paper Person 096/s);
+    await waitForCalls(page, 7);
+    assert.match((await calls(page)).at(-1), /Fictional Pagination Lab.*Invented Paper Person 096/s);
     await app.evaluate((_electron, id) => {
       globalThis.__attendwellFake.register(id).devicesList.push({
         id: 'fictional-device', label: 'Fictional Device Sentinel', status: 'active',
@@ -289,22 +488,11 @@ try {
     const hereSummary = `96 of 98 shown · Here · Whole register: ${headline}`;
     assert.equal(await print.locator('.print-summary').textContent(), allSummary);
 
-    const registerFile = join(registers, longWorkshop.id, 'register.json');
-    const state = async () => ({
-      register: await page.evaluate(async () => {
-        const { roster, workshopId } = await window.attendwell.sessionView();
-        return { workshopId, participants: roster.participants, conflicts: roster.conflicts, recent: localStorage.getItem('aw.recent') };
-      }),
-      bytes: readFileSync(registerFile),
-      mtime: statSync(registerFile).mtimeMs,
-      selected: await screen.locator('[aria-selected=true]').getAttribute('data-person'),
-      filter: await screen.getByRole('button', { pressed: true }).textContent(),
-      query: await search.inputValue(),
-    });
+    const state = () => registerState(page, longWorkshop.id);
     const before = await state();
     assert.equal(before.selected, longPeople[0].id);
     await printButton.click();
-    await waitForCalls(7);
+    await waitForCalls(page, 8);
     assert.deepEqual(await state(), before, 'Returning without printing leaves the live register and selection untouched');
 
     const saveDesktopPdf = async (name) => {
@@ -376,7 +564,7 @@ try {
     }
     console.log(`All desktop PDF: ${allPdf}\nHere desktop PDF: ${herePdf}\nWeb comparison PDF: ${webPdf}`);
   }
-  assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => w.isVisible())), false);
+  await assertHidden(app);
   console.log(run);
 } finally {
   await app.close();
