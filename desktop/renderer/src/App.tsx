@@ -39,8 +39,12 @@ const isField = (t: EventTarget | null): boolean => {
   return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
 };
 
-export function App(): JSX.Element | null {
-  const [snap, setSnap] = useState<AppSnapshot | null>(null);
+type StartupSnapshot = { kind: 'loading' | 'failed' } | { kind: 'ready'; snap: AppSnapshot };
+
+export function App(): JSX.Element {
+  const [startup, setStartup] = useState<StartupSnapshot>({ kind: 'loading' });
+  const [snapshotAttempt, setSnapshotAttempt] = useState(0);
+  const snap = startup.kind === 'ready' ? startup.snap : null;
   const [view, setView] = useState<ViewName | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -61,9 +65,18 @@ export function App(): JSX.Element | null {
   const lastOpenedWorkshopId = useRef<string | null>(null);
 
   useEffect(() => {
-    void api.state().then((s) => setSnap(s));
-    return api.onChanged(setSnap);
-  }, []);
+    let active = true;
+    const off = api.onChanged((snap) => setStartup({ kind: 'ready', snap }));
+    const settle = (outcome: StartupSnapshot) => {
+      // A change event may supply the snapshot before this request finishes.
+      if (active) setStartup((current) => current.kind === 'ready' ? current : outcome);
+    };
+    void api.state().then(
+      (snap) => settle({ kind: 'ready', snap }),
+      () => settle({ kind: 'failed' }),
+    );
+    return () => { active = false; off(); };
+  }, [snapshotAttempt]);
 
   useEffect(() => {
     let received = false;
@@ -304,7 +317,23 @@ export function App(): JSX.Element | null {
 
   const actions = useMemo(() => updateActionsFor((a) => api.update(a), (v) => api.loadNotes(v), (version, items) => setOverlay({ kind: 'notes', version, items })), []);
 
-  if (!snap || !view) return null;
+  if (!snap || !view) {
+    return (
+      <div className="app">
+        <main className="empty">
+          {startup.kind === 'failed' ? (
+            <>
+              <h2 role="alert">Could not load workshops</h2>
+              <button type="button" className="btn primary" onClick={() => {
+                setStartup((current) => current.kind === 'failed' ? { kind: 'loading' } : current);
+                setSnapshotAttempt(snapshotAttempt + 1);
+              }}>Retry</button>
+            </>
+          ) : <h2 role="status">Loading workshops…</h2>}
+        </main>
+      </div>
+    );
+  }
   const folderPath = snap.registersFolderPath;
   const gs = getStartedButton({ setupDone: snap.setupDone, exampleOpened: snap.exampleOpened, exampleRemoved: snap.exampleRemoved, hiddenSetting: snap.getStartedHidden });
   const statusLeft = view === 'session' && sessionId ? sessionStatusText(folderPath, snap.home, sessionId) : view === 'first-run' ? 'Not set up yet'
