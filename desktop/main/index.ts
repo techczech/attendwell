@@ -172,7 +172,7 @@ async function start(): Promise<void> {
   }
 
   controller = new Controller({
-    port, settings, state, platform, version, appDataRoots, onOpen: async (id) => { await sess.show(id); },
+    port, settings, state, platform, version, appDataRoots, onOpen: (id, isCurrent) => sess.show(id, isCurrent),
     updateSnapshot: () => updates.checker.snapshot(),
     changed: () => { pushState(); rebuildMenu(); },
   });

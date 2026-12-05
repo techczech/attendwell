@@ -29,8 +29,8 @@ export interface ControllerDeps {
   ensureFolder?: (path: string) => boolean;
   now?: () => Date;
   updateSnapshot(): UpdateSnapshot;
-  /** The workshop is now on screen (the session screen loads its register). */
-  onOpen?: (id: string) => Promise<void>;
+  /** Reads the register for this request. A newer open can supersede it while the read is pending. */
+  onOpen?: (id: string, isCurrent: () => boolean) => Promise<Result | void>;
   /** Tells every window that something changed. */
   changed(): void;
 }
@@ -42,6 +42,7 @@ const fail = (e: unknown): { ok: false; error: string } => ({ ok: false, error: 
 
 export class Controller {
   private readonly home: string;
+  private openRequest = 0;
   constructor(private readonly d: ControllerDeps) {
     this.home = d.home ?? homedir();
   }
@@ -57,8 +58,8 @@ export class Controller {
   }
 
   async snapshot(): Promise<AppSnapshot> {
-    const s = this.d.state.get();
     const listing = await this.d.port.workshops.list();
+    const s = this.d.state.get();
     return {
       platform: this.d.platform,
       home: this.home,
@@ -91,11 +92,18 @@ export class Controller {
   }
 
   async openWorkshop(id: string): Promise<Result> {
+    const request = ++this.openRequest;
+    const isCurrent = () => request === this.openRequest;
     try {
-      // While another workshop's check-in is open this one is shown read-only: the runtime keeps running the first.
-      const live = this.d.port.status.get();
-      if (live.session === 'idle' || live.workshopId === id) await this.d.port.openWorkshop(id);
-      await this.d.onOpen?.(id);
+      if (this.d.onOpen) {
+        // Browsing reads the target register. Start check-in owns selection of the runtime's next workshop.
+        const result = await this.d.onOpen(id, isCurrent);
+        if (result && !result.ok) return result;
+      } else {
+        const live = this.d.port.status.get();
+        if (live.session === 'idle' || live.workshopId === id) await this.d.port.openWorkshop(id);
+      }
+      if (!isCurrent()) return { ok: false, error: 'This register is no longer being opened.' };
       const s = this.d.state.get();
       this.d.state.update({ lastWorkshopId: id, ...(id === s.exampleId ? { exampleOpened: true } : {}) });
       if (id === s.exampleId) this.d.state.noteRan('workshop.open');
