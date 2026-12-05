@@ -129,3 +129,45 @@ test('Search arrows select the workshop opened by Enter', async (t) => {
   assert.deepEqual((await calls(app, page)).opened, [lanterns.id], 'Enter in search must request the highlighted workshop once');
   await page.locator('.toolbar .wt b').filter({ hasText: lanterns.title }).waitFor();
 });
+
+test('Narrowing the search makes Enter open the remaining workshop', async (t) => {
+  const { app, page } = await launch(t);
+  const { dialog, input } = await openSwitcher(page);
+  const highlighted = dialog.getByRole('option', { selected: true });
+  await page.keyboard.press('ArrowDown');
+  assert.match(await highlighted.textContent(), /Paper Lanterns/);
+  await input.fill('Kites');
+  assert.match(await highlighted.textContent(), /Paper Kites/);
+  assert.equal(await dialog.getByRole('option', { name: /^Paper Lanterns/ }).count(), 0);
+  await page.keyboard.press('Enter');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual((await calls(app, page)).opened, [kites.id]);
+  await page.locator('.toolbar .wt b').filter({ hasText: kites.title }).waitFor();
+});
+
+test('Show all workshops works by keyboard with no matching workshops', async (t) => {
+  const { app, page, library } = await launch(t);
+  const first = await openSwitcher(page);
+  await first.dialog.getByRole('option', { name: /^Paper Lanterns/ }).click();
+  await page.locator('.toolbar .wt b').filter({ hasText: lanterns.title }).waitFor();
+
+  const { dialog, input } = await openSwitcher(page);
+  await input.fill('No fictional workshop matches');
+  assert.equal(await dialog.getByRole('option').count(), 2, 'Only the two Go to actions should remain');
+  const showAll = dialog.getByRole('option', { name: /^Show all workshops\b/ });
+  await tabTo(page, showAll, 1);
+  await page.keyboard.press('Enter');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(await calls(app, page), { opened: [lanterns.id], leaves: 1 });
+  await library.waitFor();
+});
+
+test('Escape from a focused result closes the switcher without opening a register', async (t) => {
+  const { app, page, library } = await launch(t);
+  const { dialog } = await openSwitcher(page);
+  await tabTo(page, dialog.getByRole('option', { name: /^Paper Lanterns/ }), 2);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(await calls(app, page), { opened: [], leaves: 0 });
+  await library.waitFor();
+});
