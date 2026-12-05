@@ -584,6 +584,29 @@ describe('check-in on the iPad (the participant window)', () => {
 });
 
 describe('other workshops', () => {
+  test('keeps the second workshop roster when the first register read finishes last', async () => {
+    const s = await setup();
+    const firstEntered = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const readRegister = s.rt.readRegister;
+    s.rt.readRegister = async (id) => {
+      if (id === s.today.id) {
+        firstEntered.resolve();
+        await releaseFirst.promise;
+      }
+      return readRegister(id);
+    };
+    const first = s.svc.show(s.today.id);
+    try {
+      await firstEntered.promise;
+      expect(await s.svc.show(s.past.id)).toEqual({ ok: true });
+      expect(s.svc.view()).toMatchObject({ workshopId: s.past.id, phase: 'past', roster: names });
+    } finally {
+      releaseFirst.resolve();
+      await first;
+    }
+    expect(s.svc.view()).toMatchObject({ workshopId: s.past.id, phase: 'past', roster: names });
+  });
   test('a past workshop is read-only from the library, with no connection to the register', async () => {
     const s = await setup();
     await s.svc.show(s.past.id);
