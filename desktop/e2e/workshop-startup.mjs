@@ -18,46 +18,57 @@ const changedTitle = 'Fictional Lantern Workshop';
 function installStateGate() {
   const { ipcMain } = require('electron');
   const register = ipcMain.handle;
+  const calls = [];
   let reads = 0;
   ipcMain.handle = function (channel, handle) {
-    if (channel !== 'attendwell:state') return register.call(this, channel, handle);
-    return register.call(this, channel, async (event) => {
-      const first = ++reads === 1;
-      const snapshot = await handle(event);
-      if (!first) return snapshot;
-      const refuse = await new Promise((release) => {
-        globalThis.startupGate = {
-          release,
-          sendChanged(title) {
-            const listing = Object.fromEntries(Object.entries(snapshot.listing).map(([section, rows]) => [
-              section, rows.map((row) => ({ ...row, title })),
-            ]));
-            event.sender.send('attendwell:changed', { ...snapshot, listing });
-          },
-        };
-      });
-      if (refuse) throw new Error('Fictional workshop list read refused');
-      return snapshot;
+    if (!channel.startsWith('attendwell:')) return register.call(this, channel, handle);
+    return register.call(this, channel, (event, ...args) => {
+      calls.push(channel === 'attendwell:session-action' ? `${channel}:${args[0]?.kind}` : channel);
+      const result = handle(event, ...args);
+      return channel === 'attendwell:state' && ++reads === 1 ? holdInitial(event, result) : result;
     });
   };
+
+  async function holdInitial(event, result) {
+    const snapshot = await result;
+    const refuse = await new Promise((release) => {
+      globalThis.startupGate = {
+        calls,
+        release,
+        sendChanged(title) {
+          const listing = Object.fromEntries(Object.entries(snapshot.listing).map(([section, rows]) => [
+            section, rows.map((row) => ({ ...row, title })),
+          ]));
+          event.sender.send('attendwell:changed', { ...snapshot, listing });
+        },
+      };
+    });
+    if (refuse) throw new Error('Fictional workshop list read refused');
+    return snapshot;
+  }
 }
 
 const gateScript = join(run, 'state-gate.cjs');
 writeFileSync(gateScript, `(${installStateGate})();\n`);
 
-async function launch(t) {
+async function launch(t, { empty = false, setupDone = true, reopen = false } = {}) {
   const dir = mkdtempSync(join(run, 'case-'));
   const home = join(dir, 'home');
   const profile = join(dir, 'profile');
   const registers = join(dir, 'registers');
   mkdirSync(home);
   mkdirSync(profile);
-  mkdirSync(join(registers, workshop.id), { recursive: true });
-  writeFileSync(join(registers, workshop.id, 'workshop.json'), JSON.stringify(workshop));
-  writeFileSync(join(profile, 'app-state.json'), JSON.stringify({ version: 1, setupDone: true, lastWorkshopId: workshop.id }));
+  mkdirSync(registers);
+  if (!empty) {
+    mkdirSync(join(registers, workshop.id));
+    writeFileSync(join(registers, workshop.id, 'workshop.json'), JSON.stringify(workshop));
+  }
+  writeFileSync(join(profile, 'app-state.json'), JSON.stringify({
+    version: 1, setupDone, lastWorkshopId: empty ? null : workshop.id,
+  }));
   writeFileSync(join(profile, 'settings.json'), JSON.stringify({
     format: 'bridle-settings', version: 2, app: 'attendwell',
-    settings: { 'general.openLastWorkshop': false, 'updates.checkForNewVersions': false }, keys: {}, changes: [],
+    settings: { 'general.openLastWorkshop': reopen, 'updates.checkForNewVersions': false }, keys: {}, changes: [],
   }));
   const app = await electron.launch({
     args: ['-r', gateScript, root, '--use-mock-keychain'], cwd: root, timeout: 15_000,
@@ -100,13 +111,14 @@ async function releaseInitial(app, page, refuse) {
 
 const row = (page, title) => page.getByRole('listbox', { name: 'Workshops list' }).getByText(title, { exact: true });
 const visibleText = (page) => page.locator('#root').innerText();
+const retryButton = (page) => page.getByRole('button', { name: 'Retry', exact: true });
 
 test('a refused first snapshot shows Retry after a visible loading state', async (t) => {
   const { app, page, errors } = await launch(t);
   const pending = await visibleText(page);
   await releaseInitial(app, page, true);
   const refused = await visibleText(page);
-  const retry = await page.getByRole('button', { name: 'Retry', exact: true }).isVisible();
+  const retry = await retryButton(page).isVisible();
   t.diagnostic(JSON.stringify({ pending, refused, retry, errors }));
   assert.equal(retry, true, 'A refused initial snapshot must offer Retry');
   assert.match(pending, /Loading workshops/);
@@ -124,4 +136,68 @@ test('a held initial snapshot cannot replace a newer workshop list', async (t) =
   t.diagnostic(JSON.stringify({ newerVisible, olderVisible }));
   assert.equal(newerVisible, true, 'The changed event’s workshop must remain visible after the older reply');
   assert.equal(olderVisible, false, 'The initial reply must not restore the older workshop title');
+});
+
+async function startupCalls(app) {
+  return app.evaluate(() => {
+    const { calls } = globalThis.startupGate;
+    const count = (...channels) => calls.filter((channel) => channels.includes(channel)).length;
+    return {
+      reads: count('attendwell:state'),
+      creates: count('attendwell:create-workshop', 'attendwell:create-example'),
+      opens: count('attendwell:open-workshop'),
+      connectionRequests: count('attendwell:connection-test', 'attendwell:session-action:start', 'attendwell:session-action:retry'),
+      connectionsStarted: globalThis.__attendwellFake.starts(),
+    };
+  });
+}
+
+test('Retry reads the workshop list once and shows the saved workshop', async (t) => {
+  const { app, page } = await launch(t);
+  await releaseInitial(app, page, true);
+  assert.equal(await retryButton(page).isVisible(), true, 'The failed read must be retryable');
+  await retryButton(page).click();
+  await row(page, workshop.title).waitFor();
+  assert.equal(await retryButton(page).isVisible(), false);
+  const calls = await startupCalls(app);
+  t.diagnostic(JSON.stringify(calls));
+  assert.deepEqual(calls, { reads: 2, creates: 0, opens: 0, connectionRequests: 0, connectionsStarted: 0 });
+});
+
+test('a successful empty library offers its normal setup actions', async (t) => {
+  const { app, page } = await launch(t, { empty: true });
+  await releaseInitial(app, page, false);
+  const empty = page.locator('.empty').filter({ has: page.getByRole('heading', { name: 'No workshops yet' }) });
+  await empty.getByRole('heading', { name: 'No workshops yet' }).waitFor();
+  assert.equal(await empty.getByRole('button', { name: 'New workshop', exact: true }).isVisible(), true);
+  assert.equal(await empty.getByRole('button', { name: 'Choose another registers folder…', exact: true }).isVisible(), true);
+  assert.equal(await retryButton(page).isVisible(), false);
+  const calls = await startupCalls(app);
+  t.diagnostic(JSON.stringify(calls));
+  assert.deepEqual(calls, { reads: 1, creates: 0, opens: 0, connectionRequests: 0, connectionsStarted: 0 });
+});
+
+test('a late initial rejection leaves the changed workshop list usable', async (t) => {
+  const { app, page, errors } = await launch(t);
+  await app.evaluate((_electron, title) => globalThis.startupGate.sendChanged(title), changedTitle);
+  await row(page, changedTitle).waitFor();
+  await releaseInitial(app, page, true);
+  assert.equal(await row(page, changedTitle).isVisible(), true);
+  assert.equal(await retryButton(page).isVisible(), false);
+  assert.deepEqual(errors, [], 'An older rejection must be handled after a change event supplies the snapshot');
+});
+
+test('successful startup still offers first-run setup when setup is incomplete', async (t) => {
+  const { app, page } = await launch(t, { empty: true, setupDone: false });
+  await releaseInitial(app, page, false);
+  await page.getByRole('heading', { name: 'Welcome to AttendWell' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Set up AttendWell' }).isVisible(), true);
+  assert.deepEqual(await startupCalls(app), { reads: 1, creates: 0, opens: 0, connectionRequests: 0, connectionsStarted: 0 });
+});
+
+test('successful startup still reopens the saved workshop when enabled', async (t) => {
+  const { app, page } = await launch(t, { reopen: true });
+  await releaseInitial(app, page, false);
+  await page.locator('.toolbar').getByText(workshop.title, { exact: true }).waitFor();
+  assert.equal((await startupCalls(app)).opens, 1);
 });
