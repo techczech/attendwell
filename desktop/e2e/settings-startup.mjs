@@ -259,7 +259,7 @@ for (const outcome of ['cancelled', 'refused file', 'rejected IPC']) {
   });
 }
 
-test('native import Retry cancels quietly and a clean preview writes only after Apply', async (t) => {
+test('Retry import can cancel the picker and preview, and writes only after Apply', async (t) => {
   const window = await launchSettings(t, { gatePicker: true });
   const { app, page, errors, settingsFile } = window;
   const before = readFileSync(settingsFile);
@@ -290,10 +290,25 @@ test('native import Retry cancels quietly and a clean preview writes only after 
   await settle(window, picker, { index: 3 });
   const preview = page.getByRole('dialog', { name: 'Import settings', exact: true });
   t.diagnostic(JSON.stringify({ previewDialogs: await page.getByRole('dialog').allTextContents() }));
-  assert.equal(await preview.isVisible(), true);
+  await preview.waitFor();
   assert.match(await preview.innerText(), /Open the last workshop at launch/);
   assert.equal(await importFailed(page).count(), 0);
   await assertReadOnly(window, before, 4);
+
+  await preview.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await preview.waitFor({ state: 'hidden' });
+  assert.equal(await importFailed(page).count(), 0);
+  assert.equal(await retryImport(page).count(), 0);
+  await assertReadOnly(window, before, 4);
+
+  await chooseFile(window, 'rejected IPC');
+  await runMenu(app, 'Import Settings…');
+  await settle(window, picker, { index: 4 });
+  await chooseFile(window, 'clean');
+  await retryImport(page).click();
+  await settle(window, picker, { index: 5 });
+  await preview.waitFor();
+  await assertReadOnly(window, before, 6);
   t.diagnostic(JSON.stringify({ stage: 'before Apply', ...await importTrace(window) }));
 
   await preview.getByRole('button', { name: 'Import 1 setting', exact: true }).click();
@@ -305,7 +320,7 @@ test('native import Retry cancels quietly and a clean preview writes only after 
   assert.equal(saved.changes.length, 1);
   assert.equal(saved.changes[0].who.kind, 'import');
   const trace = await importTrace(window);
-  assert.deepEqual(trace, { operations: [picker, picker, picker, picker, apply], pickerCalls: 4, settingsWrites: 1 });
+  assert.deepEqual(trace, { operations: [...Array(6).fill(picker), apply], pickerCalls: 6, settingsWrites: 1 });
   t.diagnostic(JSON.stringify({ stage: 'after Apply', ...trace }));
   assert.deepEqual(errors, []);
 });
@@ -330,6 +345,12 @@ test('manual About navigation retires an existing import warning and Retry', asy
   assert.equal(await importFailed(page).count(), 0, 'Manual About navigation left the earlier import warning visible');
   assert.equal(buttonLabels.length, 1, 'About should offer only its own update status Retry');
   assert.match(alerts.join(' '), /could not load update status/i);
+
+  await page.getByRole('button', { name: 'General', exact: true }).click();
+  await generalSetting(page).waitFor();
+  assert.equal(await importFailed(page).count(), 0, 'Returning to General revived the retired import warning');
+  assert.equal(await retryImport(page).count(), 0);
+  await assertReadOnly(window, before, 1);
 });
 
 for (const [navigation, open] of [
@@ -408,6 +429,55 @@ async function sendSection({ app, page }, request) {
   }, { request, settingsRead });
   await rendererTurn(page);
 }
+
+async function activateByKeyboard(page, button) {
+  await button.waitFor();
+  for (let steps = 0; steps < 40; steps++) {
+    if (await button.evaluate((element) => element === document.activeElement)) {
+      await page.keyboard.press('Enter');
+      return;
+    }
+    await page.keyboard.press('Tab');
+  }
+  assert.fail(`Could not reach ${await button.innerText()} by keyboard`);
+}
+
+test('simultaneous import and update failures have independent keyboard retries', async (t) => {
+  const window = await launchSettings(t, { gatePicker: true, firstPick: 'rejected IPC' });
+  const { app, page, errors, settingsFile } = window;
+  const before = readFileSync(settingsFile);
+  await settle(window, settingsRead);
+  await settle(window, updateRead, { refused: true });
+  // Exercise two failures in one visit via a section request scoped to About.
+  await sendSection(window, { section: 'about', action: 'import' });
+  await settle(window, picker);
+  assert.equal(await aboutSelected(page).isVisible(), true);
+  assert.equal(await retryImport(page).isVisible(), true);
+  assert.equal(await retryUpdateStatus(page).isVisible(), true);
+  const readCounts = () => app.evaluate(() => globalThis.settingsFixture.readCounts());
+
+  await activateByKeyboard(page, retryUpdateStatus(page));
+  await settle(window, updateRead, { index: 1, refused: true });
+  assert.equal(await retryImport(page).isVisible(), true);
+  assert.deepEqual(await readCounts(), { [settingsRead]: 1, [updateRead]: 2, [picker]: 1 });
+  await assertReadOnly(window, before, 1);
+
+  await activateByKeyboard(page, retryImport(page)); // No selection, so the picker is cancelled.
+  await settle(window, picker, { index: 1 });
+  assert.equal(await retryUpdateStatus(page).isVisible(), true);
+  assert.equal(await retryImport(page).count(), 0);
+  assert.equal(await page.getByRole('dialog').count(), 0);
+  assert.deepEqual(await readCounts(), { [settingsRead]: 1, [updateRead]: 2, [picker]: 2 });
+  await assertReadOnly(window, before, 2);
+
+  await activateByKeyboard(page, retryUpdateStatus(page));
+  await settle(window, updateRead, { index: 2 });
+  assert.equal(await page.locator('[data-about-version]').isVisible(), true);
+  assert.equal(await retryButtons(page).count(), 0);
+  assert.deepEqual(await readCounts(), { [settingsRead]: 1, [updateRead]: 3, [picker]: 2 });
+  await assertReadOnly(window, before, 2);
+  assert.deepEqual(errors, []);
+});
 
 test('repeated read-only retries recover to the latest requested section and keep one import listener', async (t) => {
   const window = await launchSettings(t);
