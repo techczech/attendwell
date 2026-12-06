@@ -13,14 +13,26 @@ function installConnectionStub() {
   const { ipcMain } = require('electron');
   const handle = ipcMain.handle;
   const attempts = [];
-  const view = {
+  let view = {
     tunnel: { state: 'online', url: 'https://check-in.invalid' },
     workshopTitle: null,
     testAvailable: true,
   };
-  globalThis.connectionStub = { attempts };
+  let settings;
+  globalThis.connectionStub = {
+    attempts,
+    change(next) {
+      view = { ...view, ...next };
+      settings.send('attendwell:connection-changed', view);
+    },
+  };
   ipcMain.handle = function (channel, handler) {
-    if (channel === 'attendwell:connection') handler = () => view;
+    if (channel === 'attendwell:connection') {
+      handler = ({ sender }) => {
+        settings = sender;
+        return view;
+      };
+    }
     if (channel === 'attendwell:connection-test') {
       handler = () => new Promise((resolve, reject) => attempts.push({ resolve, reject }));
     }
@@ -114,5 +126,24 @@ test('a structured unsuccessful Settings connection test already settles', async
   assert.equal((await page.getByRole('alert').textContent())?.trim(), advice);
   assert.equal(await testing(page).isVisible(), false);
   assert.equal(await retryButton(page).isEnabled(), true);
+  assert.deepEqual(errors, []);
+});
+
+test('a rejection for an old address leaves the replacement test pending', async (t) => {
+  const { app, page, errors } = await launchSettings(t);
+  await startAttempt(app, page, testButton(page), 1);
+  await app.evaluate(() => globalThis.connectionStub.change({
+    tunnel: { state: 'online', url: 'https://replacement.invalid' },
+  }));
+  await page.getByText('replacement.invalid', { exact: true }).waitFor();
+  await startAttempt(app, page, testButton(page), 2);
+
+  await settleAttempt(app, page, 0, { refused: true });
+  assert.equal(await testing(page).isVisible(), true, 'The current attempt must stay pending');
+  assert.equal(await testButton(page).isDisabled(), true);
+  assert.equal(await page.getByRole('alert').count(), 0, 'The earlier rejection must not show advice');
+
+  await settleAttempt(app, page, 1, { result: { ok: true } });
+  await page.getByText('The check-in address reached this laptop just now.', { exact: true }).waitFor();
   assert.deepEqual(errors, []);
 });

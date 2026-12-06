@@ -18,23 +18,49 @@ export function connectionStatus(t: ConnectionView['tunnel']): { chip: string; t
   }
 }
 
+function connectionUrl(tunnel: ConnectionView['tunnel'] | undefined): string | null {
+  return tunnel && 'url' in tunnel ? tunnel.url : null;
+}
+
 export function ConnectionPage(): JSX.Element {
   const api = window.attendwellConnection;
   const [view, setView] = useState<ConnectionView | null>(null);
   const [test, setTest] = useState<TestState>({ kind: 'idle' });
   const [copied, setCopied] = useState(false);
   const testRun = useRef(0);
-  useEffect(() => { void api.view().then(setView); return api.onChanged(setView); }, []);
-  const url = view ? (view.tunnel.state === 'online' || view.tunnel.state === 'reconnecting' ? view.tunnel.url : null) : null;
-  // A result belongs to the address it tested: when the address or its state changes, the old result is dropped.
-  useEffect(() => { testRun.current++; setTest({ kind: 'idle' }); }, [url, view?.tunnel.state]);
+  useEffect(() => {
+    let lastTunnel: ConnectionView['tunnel'] | undefined;
+    let subscribed = true;
+    const receive = (next: ConnectionView): void => {
+      // Invalidate when the bridge reports a different address or tunnel state, before a pending result can settle.
+      if (next.tunnel.state !== lastTunnel?.state || connectionUrl(next.tunnel) !== connectionUrl(lastTunnel)) {
+        testRun.current++;
+        setTest({ kind: 'idle' });
+      }
+      lastTunnel = next.tunnel;
+      setView(next);
+    };
+    void api.view().then((next) => { if (subscribed && !lastTunnel) receive(next); });
+    const unsubscribe = api.onChanged(receive);
+    return () => {
+      subscribed = false;
+      testRun.current++;
+      unsubscribe();
+    };
+  }, [api]);
+  const url = connectionUrl(view?.tunnel);
   if (!view) return <div className="aw-conn" />;
   const st = connectionStatus(view.tunnel);
   const host = url ? url.replace(/^https?:\/\//, '') : null;
   const runTest = async (): Promise<void> => {
     const run = ++testRun.current;
     setTest({ kind: 'testing' });
-    const result = await api.test();
+    let result: ConnectionTest;
+    try {
+      result = await api.test();
+    } catch {
+      result = { ok: false, reason: 'failed', advice: 'The test could not run. Try again.' };
+    }
     if (run === testRun.current) setTest({ kind: 'done', result });
   };
 
