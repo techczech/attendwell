@@ -206,6 +206,7 @@ test('a refused update snapshot leaves Settings usable and offers Retry in About
 });
 
 const aboutSelected = (page) => page.locator('button[data-section="about"][aria-current="page"]');
+const openAbout = (page) => page.getByRole('button', { name: 'About', exact: true }).click();
 const picker = 'bridle-settings:importPreview';
 const apply = 'bridle-settings:importApply';
 const importFailed = (page) => page.getByRole('alert').filter({ hasText: /could not .*import/i });
@@ -306,36 +307,94 @@ test('native import Retry cancels quietly and a clean preview writes only after 
   assert.deepEqual(errors, []);
 });
 
+test('manual About navigation retires an existing import warning and Retry', async (t) => {
+  const window = await launchSettings(t, { command: 'import-settings', gatePicker: true, firstPick: 'rejected IPC' });
+  const { page, settingsFile, errors } = window;
+  const before = readFileSync(settingsFile);
+  await settle(window, updateRead, { refused: true });
+  await settle(window, settingsRead);
+  await settle(window, picker);
+  assert.equal(await importFailed(page).isVisible(), true);
+  assert.equal(await retry(page).count(), 1);
+
+  await openAbout(page);
+  await aboutSelected(page).waitFor();
+  const alerts = await page.getByRole('alert').allTextContents();
+  const retryButtons = await page.getByRole('button', { name: /^Retry/ }).allTextContents();
+  t.diagnostic(JSON.stringify({ alerts, retryButtons, ...await importTrace(window) }));
+  await assertReadOnly(window, before, 1);
+  assert.deepEqual(errors, []);
+  assert.equal(await importFailed(page).count(), 0, 'Manual About navigation left the earlier import warning visible');
+  assert.equal(retryButtons.length, 1, 'About should offer only its own update status Retry');
+  assert.match(alerts.join(' '), /could not load update status/i);
+});
+
+for (const [navigation, open] of [
+  ['the native About command', ({ app }) => runMenu(app, 'About AttendWell')],
+  ['manual About navigation', ({ page }) => openAbout(page)],
+]) {
+  for (const outcome of ['clean', 'rejected IPC']) {
+    test(`${navigation} supersedes an import reply with ${outcome}`, async (t) => {
+      const window = await launchSettings(t, { gatePicker: true });
+      const { app, page, errors, settingsFile } = window;
+      const before = readFileSync(settingsFile);
+      await settle(window, updateRead);
+      await settle(window, settingsRead);
+
+      await chooseFile(window, outcome);
+      await runMenu(app, 'Import Settings…');
+      const replyKind = await app.evaluate(async (_electron, picker) => {
+        const read = await globalThis.settingsFixture.readAt(picker, 0);
+        // Let main finish; the IPC reply to the renderer stays gated until after About opens.
+        return read.reply.then(
+          (picked) => picked && !picked.preview.refused ? 'clean' : 'unexpected preview',
+          () => 'rejected IPC',
+        );
+      }, picker);
+      assert.equal(replyKind, outcome);
+      await open(window);
+      await aboutSelected(page).waitFor();
+      await settle(window, picker);
+
+      t.diagnostic(JSON.stringify({
+        lateReply: outcome,
+        aboutSelected: await aboutSelected(page).isVisible(),
+        alerts: await page.getByRole('alert').allTextContents(),
+        dialogs: await page.getByRole('dialog').allTextContents(),
+        ...await importTrace(window),
+      }));
+      await assertReadOnly(window, before, 1);
+      assert.deepEqual(errors, []);
+      assert.equal(await aboutSelected(page).isVisible(), true, 'The earlier import reply displaced About');
+      assert.equal(await page.getByRole('dialog').count(), 0, 'The earlier import reply opened a sheet');
+      assert.equal(await importFailed(page).count(), 0, 'The earlier import reply showed a stale failure');
+      assert.equal(await retry(page).count(), 0);
+    });
+  }
+}
+
 for (const outcome of ['clean', 'rejected IPC']) {
-  test(`the native About command supersedes an import reply with ${outcome}`, async (t) => {
-    const window = await launchSettings(t, { gatePicker: true });
+  test(`manual About navigation supersedes an in-page import reply with ${outcome}`, async (t) => {
+    const window = await launchSettings(t, { gatePicker: true, firstPick: outcome });
     const { app, page, errors, settingsFile } = window;
     const before = readFileSync(settingsFile);
     await settle(window, updateRead);
     await settle(window, settingsRead);
-
-    await chooseFile(window, outcome);
-    await runMenu(app, 'Import Settings…');
-    const replyKind = await app.evaluate(async (_electron, picker) => {
-      const read = await globalThis.settingsFixture.readAt(picker, 0);
-      // Let main finish; the IPC reply to the renderer stays gated until after About opens.
-      return read.reply.then(
-        (picked) => picked && !picked.preview.refused ? 'clean' : 'unexpected preview',
-        () => 'rejected IPC',
-      );
-    }, picker);
-    assert.equal(replyKind, outcome);
-    await runMenu(app, 'About AttendWell');
+    await page.getByRole('button', { name: 'Import settings…', exact: true }).click();
+    await app.evaluate(async (_electron, picker) => { await globalThis.settingsFixture.readAt(picker, 0); }, picker);
+    await openAbout(page);
     await aboutSelected(page).waitFor();
     await settle(window, picker);
 
-    assert.equal(await aboutSelected(page).isVisible(), true, 'The earlier import reply displaced About');
-    assert.equal(await page.getByRole('dialog').count(), 0, 'The earlier import reply opened a sheet');
-    assert.equal(await importFailed(page).count(), 0, 'The earlier import reply showed a stale failure');
-    assert.equal(await retry(page).count(), 0);
+    t.diagnostic(JSON.stringify({
+      lateReply: outcome, alerts: await page.getByRole('alert').allTextContents(),
+      dialogs: await page.getByRole('dialog').allTextContents(), ...await importTrace(window),
+    }));
     await assertReadOnly(window, before, 1);
-    t.diagnostic(JSON.stringify({ lateReply: outcome, section: 'about', ...await importTrace(window) }));
     assert.deepEqual(errors, []);
+    assert.equal(await aboutSelected(page).isVisible(), true);
+    assert.equal(await page.getByRole('dialog').count(), 0, 'The earlier in-page import reply opened a sheet');
+    assert.equal(await page.getByRole('alert').count(), 0, 'The earlier in-page import reply showed a stale failure');
   });
 }
 
