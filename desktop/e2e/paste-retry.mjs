@@ -228,6 +228,12 @@ test('a rejected Add keeps pasted text and requires a fresh preview', async (t) 
   assert.equal(await add.isEnabled(), true, 'The fresh preview must clear the old busy state');
   assert.equal(await sheet.getByRole('alert').count(), 0);
   assert.equal(readFileSync(registerPath, 'utf8'), before);
+
+  await add.click();
+  await sheet.waitFor({ state: 'detached' });
+  assert.deepEqual(persistedNames(registerPath), ['Morgan Example', 'River Example']);
+  assert.equal((await addCalls(app)).length, 2);
+  assert.equal((await registerLists(ui)).length, 1, 'Only the fresh confirmation commits a list');
 });
 
 for (const outcome of ['rejection', 'success']) {
@@ -266,6 +272,79 @@ for (const outcome of ['rejection', 'success']) {
     assert.deepEqual(errors, [], 'A retired rejection must be handled too');
   });
 }
+
+function persistedNames(registerPath) {
+  return JSON.parse(readFileSync(registerPath, 'utf8')).participants.map(({ name }) => name).sort();
+}
+
+function registerLists({ app, workshopId }) {
+  return app.evaluate((_electron, id) => globalThis.__attendwellFake.register(id).nameLists, workshopId);
+}
+
+test('a changed register shows its revised Paste plan for a new confirmation', async (t) => {
+  const ui = await launchPaste(t);
+  const { app, sheet, input, add, errors, workshopId, registerPath } = ui;
+  await showPastePreview(ui, 0, names);
+  assert.equal(await add.textContent(), 'Add 2 people');
+  const originalToken = await app.evaluate(() => globalThis.pasteFixture.previews[0].answer.value.token);
+  // A second writer books one person after the real preview has reached the sheet.
+  await app.evaluate(async (_electron, id) => {
+    await globalThis.__attendwellFake.register(id).addParticipant('River Example', 'river@example.org');
+  }, workshopId);
+
+  await add.click();
+  await sheet.getByRole('alert').filter({ hasText: 'The register changed after the preview. Check the new preview, then apply it.' }).waitFor();
+  assert.equal(await input.inputValue(), names);
+  assert.equal(await add.textContent(), 'Add 1 person');
+  assert.equal(await add.isEnabled(), true);
+  await sheet.getByText('already in the register (same email)', { exact: true }).waitFor();
+  assert.deepEqual(await addCalls(app), [originalToken]);
+  assert.deepEqual(await registerLists(ui), [], 'The first confirmation must not commit the changed plan');
+
+  await add.click();
+  await sheet.waitFor({ state: 'detached' });
+  const calls = await addCalls(app);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1]);
+  assert.notEqual(calls[1], originalToken);
+  const lists = await registerLists(ui);
+  assert.equal(lists.length, 1);
+  assert.equal(lists[0].added, 1);
+  assert.equal(lists[0].known, 1);
+  assert.deepEqual(persistedNames(registerPath), ['Morgan Example', 'River Example']);
+  assert.deepEqual(errors, []);
+});
+
+test('a lost Add reply after a write previews the existing rows without allowing another Add', async (t) => {
+  const ui = await launchPaste(t, { holdFirstAdd: 'after-write' });
+  const { app, sheet, input, add, retry, errors, registerPath } = ui;
+  await showPastePreview(ui, 0, names);
+  assert.equal(readFileSync(registerPath, 'utf8'), emptyRegister);
+  await holdAdd(ui);
+  const writtenBytes = readFileSync(registerPath, 'utf8');
+  assert.deepEqual(persistedNames(registerPath), ['Morgan Example', 'River Example']);
+  const committedLists = await registerLists(ui);
+  assert.equal(committedLists.length, 1);
+
+  await answerAdd(ui, 'rejection');
+  assert.ok((await sheet.getByRole('alert').allTextContents()).includes(unconfirmedAdd),
+    'Show the unconfirmed Add after a successful write with a lost reply');
+  assert.equal(await input.inputValue(), names);
+  assert.equal(await input.isEditable(), true);
+  assert.equal(await add.isDisabled(), true);
+  await retry.click();
+  await waitForPreview(app, 1, names);
+  assert.equal(await add.isDisabled(), true);
+  await answerPreview(ui, 1);
+  await sheet.getByText('This list was already added. Adding it again changes nothing.', { exact: true }).waitFor();
+  assert.equal(await add.isDisabled(), true);
+  await add.evaluate((button) => button.click());
+  await pasteCalls(ui);
+  assert.equal((await addCalls(app)).length, 1);
+  assert.deepEqual(await registerLists(ui), committedLists);
+  assert.equal(readFileSync(registerPath, 'utf8'), writtenBytes);
+  assert.deepEqual(errors, []);
+});
 
 async function pasteCalls({ app, page }) {
   // An IPC round trip from the same renderer drains calls sent before the read.
