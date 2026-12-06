@@ -147,3 +147,46 @@ test('a rejection for an old address leaves the replacement test pending', async
   await page.getByText('The check-in address reached this laptop just now.', { exact: true }).waitFor();
   assert.deepEqual(errors, []);
 });
+
+test('a successful retry after a refusal restores the existing success message', async (t) => {
+  const { app, page, errors } = await launchSettings(t);
+  await startAttempt(app, page, testButton(page), 1);
+  await settleAttempt(app, page, 0, { refused: true });
+  await startAttempt(app, page, retryButton(page), 2);
+  await settleAttempt(app, page, 1, { result: { ok: true } });
+
+  await page.getByText('The check-in address reached this laptop just now.', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('alert').count(), 0);
+  assert.equal(await testing(page).isVisible(), false);
+  assert.equal(await retryButton(page).isEnabled(), true);
+  assert.deepEqual(errors, []);
+});
+
+test('a result from before reconnect cannot replace the new test result', async (t) => {
+  const { app, page, errors } = await launchSettings(t);
+  await startAttempt(app, page, testButton(page), 1);
+  await app.evaluate(() => globalThis.connectionStub.change({
+    tunnel: { state: 'reconnecting', url: 'https://check-in.invalid', attempt: 1 },
+    testAvailable: false,
+  }));
+  await page.getByRole('status').filter({ hasText: 'Reconnecting… attempt 1' }).waitFor();
+  await testing(page).waitFor({ state: 'hidden' });
+  assert.equal(await testButton(page).isDisabled(), true);
+
+  await app.evaluate(() => globalThis.connectionStub.change({
+    tunnel: { state: 'online', url: 'https://check-in.invalid' },
+    testAvailable: true,
+  }));
+  await page.getByRole('status').filter({ hasText: /^Online$/ }).waitFor();
+  assert.equal(await testButton(page).isEnabled(), true);
+  await startAttempt(app, page, testButton(page), 2);
+
+  const advice = 'The connection test after reconnect did not answer.';
+  await settleAttempt(app, page, 1, { result: { ok: false, reason: 'fixture-timeout', advice } });
+  assert.equal((await page.getByRole('alert').textContent())?.trim(), advice);
+  await settleAttempt(app, page, 0, { result: { ok: true } });
+  assert.equal((await page.getByRole('alert').textContent())?.trim(), advice);
+  assert.equal(await page.getByText('The check-in address reached this laptop just now.', { exact: true }).count(), 0);
+  assert.equal(await retryButton(page).isEnabled(), true);
+  assert.deepEqual(errors, []);
+});
