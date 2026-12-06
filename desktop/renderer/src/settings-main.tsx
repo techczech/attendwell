@@ -16,7 +16,7 @@ import { updateActionsFor } from './updateActions.ts';
 
 declare global { interface Window { attendwellUpdates: UpdatesApi; bridleSettings: SettingsBridge } }
 
-type Opened = { section: string; sheet?: SheetState; n: number };
+type Opened = { section: string; sheet?: SheetState; retryImport?: () => void; n: number };
 
 type ReadPhase = 'loading' | 'failed';
 type ReadState<T> = { phase: ReadPhase } | { phase: 'ready'; value: T };
@@ -50,13 +50,21 @@ function SettingsApp(): JSX.Element {
 
     const open = async (req: SectionRequest): Promise<void> => {
       const revision = ++sectionRevision;
-      let sheet: SheetState | undefined;
-      if (req.action === 'import') {
-        const picked = await Promise.resolve().then(() => bridge.importPick()).catch(() => null);
-        if (picked) sheet = { kind: picked.preview.refused ? 'refused' : 'import', fileName: picked.fileName, preview: picked.preview };
-      }
-      if (active && revision === sectionRevision) {
-        setOpened((o) => ({ section: req.section, ...(sheet ? { sheet } : {}), n: o.n + 1 }));
+      const isCurrent = () => active && revision === sectionRevision;
+      setOpened((o) => ({ section: req.section, n: o.n + 1 }));
+      if (req.action !== 'import') return;
+
+      try {
+        const picked = await bridge.importPick();
+        if (!isCurrent() || !picked) return;
+        const sheet: SheetState = { kind: picked.preview.refused ? 'refused' : 'import', fileName: picked.fileName, preview: picked.preview };
+        setOpened((o) => ({ section: req.section, sheet, n: o.n + 1 }));
+      } catch {
+        if (!isCurrent()) return;
+        const retryImport = () => {
+          if (isCurrent()) void open(req);
+        };
+        setOpened((o) => ({ ...o, retryImport }));
       }
     };
 
@@ -145,6 +153,12 @@ function SettingsApp(): JSX.Element {
   return (
     <>
       {title}
+      {opened.retryImport && (
+        <div className="aw-row between aw-settings-import-status">
+          <p role="alert" className="aw-bad">Could not open or preview a settings file for import.</p>
+          <button type="button" className="aw-btn" onClick={opened.retryImport}>Retry</button>
+        </div>
+      )}
       <SettingsWindow
         key={opened.n}
         className="aw-settings"
