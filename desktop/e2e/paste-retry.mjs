@@ -230,12 +230,15 @@ for (const { name, sendsClose, leave } of exits) {
     assert.equal(await add.isDisabled(), true);
     await add.evaluate((button) => button.click());
     assert.deepEqual(await addCalls(app), []);
-    await page.clock.runFor(previewDelay);
+    const beforeFreshPreview = [...atExit, pasteCall('')];
+    await page.clock.runFor(previewDelay - 1);
+    assert.deepEqual(await pasteCalls(ui), beforeFreshPreview, 'The fresh preview is still queued at 199 ms');
+    await page.clock.runFor(1);
     await waitForPreview(app, 1, fresh);
     await deliverPreview(app, 1, 'success');
     await sheet.getByRole('button', { name: 'Add 1 person' }).waitFor();
     assert.equal(await add.isEnabled(), true);
-    assert.deepEqual(await pasteCalls(ui), [...atExit, pasteCall(''), pasteCall(fresh)]);
+    assert.deepEqual(await pasteCalls(ui), [...beforeFreshPreview, pasteCall(fresh)], 'The clock and bridge observe a mounted preview at 200 ms');
 
     const [oldToken, freshToken] = await app.evaluate(() => globalThis.pasteFixture.previews.map(({ answer }) => answer.value.token));
     assert.ok(oldToken);
