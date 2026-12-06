@@ -208,6 +208,7 @@ export function App(): JSX.Element {
     if (r.value && 'source' in r.value) setOverlay({ kind: 'names-import', view: r.value });
   }, [flash]);
   const closeSheet = useCallback((kind: 'names-close' | 'recovery-close') => { setOverlay(null); void api.sheetAct({ kind }); }, []);
+  const previewPasteNames = useCallback((text: string) => api.sheetAct({ kind: 'names-paste', text }), []);
   const addNames = useCallback(async (token: string) => {
     const r = await api.sheetAct({ kind: 'names-add', token });
     if (r.ok && r.value && 'source' in r.value && r.value.written) {
@@ -414,7 +415,7 @@ export function App(): JSX.Element {
       ) : null}
       {overlay?.kind === 'review' && sv?.roster ? <ReviewSheet roster={sv.roster as Roster} onClose={() => setOverlay(null)} onCopy={() => void act({ kind: 'copy', what: 'review-bcc' }, 'Bcc list copied')} /> : null}
       {overlay?.kind === 'names-paste' ? (
-        <PasteNamesSheet onPreview={(text) => api.sheetAct({ kind: 'names-paste', text })} onAdd={addNames} onClose={() => closeSheet('names-close')} />
+        <PasteNamesSheet onPreview={previewPasteNames} onAdd={addNames} onClose={() => closeSheet('names-close')} />
       ) : null}
       {overlay?.kind === 'names-import' ? (
         <ImportNamesSheet initial={overlay.view} onMap={(mapping) => api.sheetAct({ kind: 'names-map', mapping })} onUpdateBookings={(on) => api.sheetAct({ kind: 'names-update-bookings', on })} onAdd={addNames} onClose={() => closeSheet('names-close')} />
