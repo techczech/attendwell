@@ -1,6 +1,6 @@
 // The name-list sheets (Paste names, Import names from a file) and Import iPad recovery file, as locked in names-paste,
 // names-preview and recovery-import. The window shows what main previews; it never reads a file or writes the register itself.
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { Result, SheetAnswer } from '../../shared/ipc.ts';
 import {
   addBlocked, addLabel, importTally, pasteTally, previewRows, recoveryLine, recoveryReason, resultText, sameNameText,
@@ -58,52 +58,78 @@ function Foot({ note, view, busy, onClose, onAdd }: { note: string; view: NamesS
   );
 }
 
+type PastePreview =
+  | { kind: 'pending' }
+  | { kind: 'failed'; error: string }
+  | { kind: 'ready'; view: NamesSheetView | null };
+
 /** Paste names: one person per line, a live tally on the right, nothing written until Add. */
 export function PasteNamesSheet({ onPreview, onAdd, onClose }: { onPreview(text: string): Answer; onAdd(token: string): Answer; onClose(): void }): JSX.Element {
   const [text, setText] = useState('');
-  const [view, setView] = useState<NamesSheetView | null>(null);
-  // The text the shown preview was made from: once the text differs, Add is off until the new preview answers.
-  const [previewed, setPreviewed] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<PastePreview>({ kind: 'pending' });
   const [busy, setBusy] = useState(false);
-  const seq = useRef(0);
-  useEffect(() => {
-    const n = (seq.current += 1);
-    const t = setTimeout(() => {
-      void onPreview(text).then((r) => {
-        if (n !== seq.current) return;
-        if (!r.ok) { setError(r.error); return; }
-        setError(null); setView(asNames(r)); setPreviewed(text);
-      });
-    }, text ? 200 : 0);
-    return () => clearTimeout(t);
-  }, [text]);
-  const fresh = previewed === text;
+  const revision = useRef(0);
+  const timer = useRef<ReturnType<typeof setTimeout>>();
+
+  const requestPreview = useCallback((input: string, wait: number): void => {
+    const request = ++revision.current;
+    clearTimeout(timer.current);
+    setPreview({ kind: 'pending' });
+    timer.current = setTimeout(async () => {
+      let next: PastePreview;
+      try {
+        const result = await onPreview(input);
+        next = result.ok ? { kind: 'ready', view: asNames(result) } : { kind: 'failed', error: result.error };
+      } catch {
+        next = { kind: 'failed', error: 'The preview could not be loaded. Try again.' };
+      }
+      if (request === revision.current) setPreview(next);
+    }, wait);
+  }, [onPreview]);
+
+  useLayoutEffect(() => {
+    requestPreview('', 0);
+    return () => {
+      // Retire the reply when the sheet leaves, including when another command replaces the overlay.
+      ++revision.current;
+      clearTimeout(timer.current);
+    };
+  }, [requestPreview]);
+
+  const view = preview.kind === 'ready' ? preview.view : null;
+  const shown = preview.kind === 'failed' ? { ...EMPTY_PASTE, error: preview.error } : view;
   const add = async (): Promise<void> => {
-    if (!fresh || !view?.token) return;
+    if (busy || !view?.token || view.error || addBlocked(view.plan)) return;
+    const request = revision.current;
     setBusy(true);
     const r = await onAdd(view.token);
     setBusy(false);
-    if (!r.ok) { setError(r.error); return; }
-    // Not written (the register changed after the preview): main sent the new preview, with a note saying so.
+    if (request !== revision.current) return;
+    if (!r.ok) { setPreview({ kind: 'ready', view: { ...view, error: r.error } }); return; }
+    // The register changed after the preview. Main sent the new preview, with a note saying so.
     const v = asNames(r);
-    if (v && !v.written) { setError(null); setView(v); }
+    if (v && !v.written) setPreview({ kind: 'ready', view: v });
   };
   const plan = view?.plan ?? null;
-  const shown: NamesSheetView | null = view && !fresh ? { ...view, token: null } : view;
-  const withError: NamesSheetView | null = error ? { ...(shown ?? EMPTY_PASTE), error } : shown;
   return (
     <Sheet label="Paste names" title="Paste names" icon="clipboard-paste" onClose={onClose} width={960}
-      foot={<Foot note="Kept only on this laptop." view={withError} busy={busy} onClose={onClose} onAdd={() => void add()} />}>
+      foot={<Foot note="Kept only on this laptop." view={shown} busy={busy || preview.kind === 'pending'} onClose={onClose} onAdd={() => void add()} />}>
       <div className="names-grid">
         <div className="field">
           <label htmlFor="names-text">One person per line. An email address after a comma is optional.</label>
-          <textarea id="names-text" className="paste mono" value={text} spellCheck={false} onChange={(e) => setText(e.target.value)} placeholder={'Aisha Rahman, aisha.rahman@example.ac.uk\nHenrik Olsen'} />
+          <textarea id="names-text" className="paste mono" value={text} spellCheck={false} onChange={(e) => {
+            const input = e.target.value;
+            setText(input);
+            requestPreview(input, input ? 200 : 0);
+          }} placeholder={'River Example, river@example.org\nMorgan Example'} />
         </div>
         <div className="names-side" aria-live="polite">
           <div className="lab">What will be added</div>
-          {plan ? <Tally variant="stack" lines={pasteTally(plan)} /> : <p className="none">Paste a list to see who will be added.</p>}
-          <Notes view={withError} />
+          {preview.kind === 'pending' ? <p className="none" role="status">Updating preview…</p>
+            : plan ? <Tally variant="stack" lines={pasteTally(plan)} />
+            : preview.kind === 'ready' ? <p className="none">Paste a list to see who will be added.</p> : null}
+          <Notes view={shown} />
+          {preview.kind === 'failed' ? <div><button type="button" className="btn" onClick={() => requestPreview(text, 0)}>Retry preview</button></div> : null}
         </div>
       </div>
     </Sheet>
