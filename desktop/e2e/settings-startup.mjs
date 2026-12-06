@@ -10,7 +10,7 @@ const root = resolve(import.meta.dirname, '..');
 assert.ok(process.argv[2], 'Pass a private scratch directory');
 const scratch = resolve(process.argv[2]);
 
-function gateSettingsReads() {
+function gateSettingsReads(gatePicker) {
   const { app, ipcMain } = require('electron');
   app.on('browser-window-created', (_event, window) => {
     window.webContents.setBackgroundThrottling(false);
@@ -19,6 +19,8 @@ function gateSettingsReads() {
   const events = new EventEmitter();
   const handle = ipcMain.handle;
   const reads = { 'bridle-settings:view': [], 'attendwell:update': [] };
+  const picker = 'bridle-settings:importPreview';
+  if (gatePicker) reads[picker] = [];
   const operations = [];
   globalThis.settingsFixture = {
     operations,
@@ -34,6 +36,7 @@ function gateSettingsReads() {
     if (Object.hasOwn(reads, channel)) {
       const original = handler;
       handler = (event, ...args) => new Promise((release, reject) => {
+        if (channel === picker) operations.push(channel);
         const reply = Promise.resolve(original(event, ...args));
         reads[channel].push({ release, reject, reply, sender: event.sender });
         events.emit(channel);
@@ -49,14 +52,14 @@ function gateSettingsReads() {
   };
 }
 
-async function launchSettings(t) {
+async function launchSettings(t, { command = 'settings', gatePicker = false } = {}) {
   const dir = mkdtempSync(join(scratch, 'settings-'));
   const home = join(dir, 'home');
   const profile = join(dir, 'profile');
   const registers = join(dir, 'registers');
   const stub = join(dir, 'settings-stub.cjs');
   for (const folder of [home, profile, registers]) mkdirSync(folder);
-  writeFileSync(stub, `(${gateSettingsReads})();\n`);
+  writeFileSync(stub, `(${gateSettingsReads})(${gatePicker});\n`);
   const settingsFile = join(profile, 'settings.json');
   writeFileSync(settingsFile, JSON.stringify({
     format: 'bridle-settings', version: 2, app: 'attendwell',
@@ -73,7 +76,7 @@ async function launchSettings(t) {
   const main = await app.firstWindow({ timeout: 6000 });
   await main.waitForFunction(() => typeof window.attendwell?.runCommand === 'function', null, { timeout: 6000 });
   const settingsWindow = app.waitForEvent('window', { timeout: 6000 });
-  await main.evaluate(() => window.attendwell.runCommand('settings'));
+  await main.evaluate((id) => window.attendwell.runCommand(id), command);
   const page = await settingsWindow;
   page.setDefaultTimeout(6000);
   assert.deepEqual(await app.evaluate(({ BrowserWindow }) =>
@@ -89,13 +92,14 @@ const refusal = 'Fictional IPC refusal';
 const retry = (page) => page.getByRole('button', { name: 'Retry', exact: true });
 const generalSetting = (page) => page.getByText('Open the last workshop at launch', { exact: true });
 
-async function settle({ app, page }, channel, { index = 0, refused = false, patch } = {}) {
-  await app.evaluate(async (_electron, { channel, index, refused, refusal, patch }) => {
+async function settle({ app, page }, channel, { index = 0, refused = false, patch, result } = {}) {
+  await app.evaluate(async (_electron, { channel, index, refused, refusal, patch, result }) => {
     const read = await globalThis.settingsFixture.readAt(channel, index);
     if (refused) read.reject(new Error(refusal));
-    else read.release({ ...await read.reply, ...patch });
+    else if (result !== undefined) read.release(result);
+    else read.release(patch ? { ...await read.reply, ...patch } : await read.reply);
     await new Promise(setImmediate);
-  }, { channel, index, refused, refusal, patch });
+  }, { channel, index, refused, refusal, patch, result });
   await rendererTurn(page);
 }
 
@@ -139,6 +143,49 @@ test('a refused update snapshot leaves Settings usable and offers Retry in About
 
 const aboutSelected = (page) => page.locator('button[data-section="about"][aria-current="page"]');
 const picker = 'bridle-settings:importPreview';
+const importFailed = (page) => page.getByRole('alert').filter({ hasText: /could not .*import/i });
+const refusedFile = {
+  fileName: 'fictional-wrong-file.json',
+  preview: {
+    changes: [], skipped: [], alreadyMatch: 0,
+    refused: { code: 'wrong-format', message: 'This is not a settings export' },
+  },
+};
+
+for (const outcome of ['cancelled', 'refused file', 'rejected IPC']) {
+  test(`native import distinguishes ${outcome}`, async (t) => {
+    const window = await launchSettings(t, { command: 'import-settings', gatePicker: true });
+    const { app, page, errors, settingsFile } = window;
+    const before = readFileSync(settingsFile);
+    await settle(window, updateRead);
+    await settle(window, settingsRead);
+    await settle(window, picker, {
+      refused: outcome === 'rejected IPC',
+      result: outcome === 'refused file' ? refusedFile : undefined,
+    });
+
+    const operations = await app.evaluate(() => globalThis.settingsFixture.operations);
+    const unchanged = readFileSync(settingsFile).equals(before);
+    t.diagnostic(JSON.stringify({
+      outcome, operations, settingsWriteCalls: operations.filter((channel) => channel !== picker).length, unchanged,
+      visibleAlert: await page.getByRole('alert').allTextContents(),
+      dialogs: await page.getByRole('dialog').allTextContents(), retry: await retry(page).count(),
+    }));
+    assert.deepEqual(operations, [picker]);
+    assert.equal(unchanged, true, 'Opening Import Settings changed the fictional settings file');
+    assert.equal(await page.getByRole('dialog').count(), outcome === 'refused file' ? 1 : 0);
+    if (outcome === 'refused file') {
+      assert.equal(await page.getByRole('dialog', { name: 'This file cannot be imported' }).isVisible(), true);
+      assert.equal(await page.getByRole('button', { name: 'Choose another file…' }).isVisible(), true);
+    } else {
+      assert.equal(await generalSetting(page).isVisible(), true);
+    }
+    const rejected = outcome === 'rejected IPC';
+    assert.equal(await importFailed(page).isVisible(), rejected, 'Only a rejected picker IPC must explain the import failure');
+    assert.equal(await retry(page).count(), rejected ? 1 : 0);
+    assert.deepEqual(errors, []);
+  });
+}
 
 async function sendSection({ app, page }, request) {
   await app.evaluate(async (_electron, { request, settingsRead }) => {
