@@ -3,6 +3,7 @@ body { margin: 0; overflow: hidden; }
 #root { display: flex; flex-direction: column; }
 .aw-settings-titlebar { flex: none; height: 38px; display: flex; align-items: center; justify-content: center; font-weight: 600; background: #d9dfe5; border-bottom: 1px solid #b9c3cc; -webkit-app-region: drag; font: 600 13px -apple-system, 'Segoe UI', sans-serif; }
 .bsw-root.aw-settings { flex: 1; height: auto; min-height: 0; --bsw-accent: #21607f; }
+.aw-settings-startup { max-width: 560px; padding: 16px; color: #18262f; font: 13px/1.4 -apple-system, 'Segoe UI', sans-serif; }
 .aw-conn { padding: 16px; display: flex; flex-direction: column; gap: 16px; user-select: text; font: 13px/1.4 -apple-system, 'Segoe UI', sans-serif; color: #18262f; }
 .aw-card { border: 1px solid #b9c3cc; border-radius: 10px; overflow: hidden; background: #fff; }
 .aw-card h3 { margin: 0; padding: 9px 14px; background: #c9d5df; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
