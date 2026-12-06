@@ -10,7 +10,7 @@ const root = resolve(import.meta.dirname, '..');
 assert.ok(process.argv[2], 'Pass a private scratch directory');
 const scratch = resolve(process.argv[2]);
 
-function gateSettingsReads(gatePicker) {
+function gateSettingsReads({ gatePicker, mainBundle, settingsFile, firstFile }) {
   const { app, ipcMain } = require('electron');
   app.on('browser-window-created', (_event, window) => {
     window.webContents.setBackgroundThrottling(false);
@@ -24,6 +24,9 @@ function gateSettingsReads(gatePicker) {
   const operations = [];
   globalThis.settingsFixture = {
     operations,
+    settingsWrites: 0,
+    pickerCalls: 0,
+    nextFile: firstFile,
     readCounts: () => Object.fromEntries(Object.entries(reads).map(([channel, list]) => [channel, list.length])),
     async readAt(channel, index) {
       while (!reads[channel][index]) {
@@ -32,12 +35,46 @@ function gateSettingsReads(gatePicker) {
       return reads[channel][index];
     },
   };
+  const fixture = globalThis.settingsFixture;
+  const fs = require('node:fs/promises');
+  const rename = fs.rename;
+  fs.rename = async (from, to) => {
+    await rename(from, to);
+    if (to === settingsFile) fixture.settingsWrites++;
+  };
+
+  if (gatePicker) {
+    // Replace only the test-mode dialog stub in memory. The real host still validates IPC, reads the file, and applies its preview.
+    const { registerHooks } = require('node:module');
+    const { readFileSync } = require('node:fs');
+    const { pathToFileURL } = require('node:url');
+    const bundleUrl = pathToFileURL(mainBundle).href;
+    const cancelStub = 'showOpenDialog: async () => ({ canceled: true, filePaths: [] })';
+    fixture.pick = async () => {
+      fixture.pickerCalls++;
+      const file = fixture.nextFile;
+      fixture.nextFile = null;
+      return file ? { canceled: false, filePaths: [file] } : { canceled: true, filePaths: [] };
+    };
+    registerHooks({
+      load(url, context, nextLoad) {
+        const loaded = nextLoad(url, context);
+        if (url !== bundleUrl) return loaded;
+        const source = readFileSync(mainBundle, 'utf8');
+        if (source.split(cancelStub).length !== 2) throw new Error('Expected one test-mode picker stub in the desktop build');
+        return { ...loaded, source: source.replace(cancelStub, 'showOpenDialog: globalThis.settingsFixture.pick') };
+      },
+    });
+  }
+
   ipcMain.handle = function (channel, handler) {
     if (Object.hasOwn(reads, channel)) {
       const original = handler;
       handler = (event, ...args) => new Promise((release, reject) => {
         if (channel === picker) operations.push(channel);
         const reply = Promise.resolve(original(event, ...args));
+        // The fixture will deliver this reply when instructed, including a real file-read rejection.
+        void reply.catch(() => {});
         reads[channel].push({ release, reject, reply, sender: event.sender });
         events.emit(channel);
       });
@@ -52,19 +89,30 @@ function gateSettingsReads(gatePicker) {
   };
 }
 
-async function launchSettings(t, { command = 'settings', gatePicker = false } = {}) {
+async function launchSettings(t, { command = 'settings', gatePicker = false, firstPick } = {}) {
   const dir = mkdtempSync(join(scratch, 'settings-'));
   const home = join(dir, 'home');
   const profile = join(dir, 'profile');
   const registers = join(dir, 'registers');
   const stub = join(dir, 'settings-stub.cjs');
   for (const folder of [home, profile, registers]) mkdirSync(folder);
-  writeFileSync(stub, `(${gateSettingsReads})(${gatePicker});\n`);
   const settingsFile = join(profile, 'settings.json');
   writeFileSync(settingsFile, JSON.stringify({
     format: 'bridle-settings', version: 2, app: 'attendwell',
-    settings: { 'updates.checkForNewVersions': false }, keys: {}, changes: [],
+    settings: { 'updates.checkForNewVersions': false, 'workshops.registersFolder': registers }, keys: {}, changes: [],
   }));
+  const files = {
+    clean: join(dir, 'fictional-settings.json'),
+    'refused file': join(dir, 'fictional-wrong-file.json'),
+    'rejected IPC': join(dir, 'fictional-missing-file.json'),
+  };
+  writeFileSync(files.clean, JSON.stringify({
+    format: 'bridle-settings-export', version: 1, app: 'attendwell',
+    settings: { 'general.openLastWorkshop': true }, keys: {},
+  }));
+  writeFileSync(files['refused file'], JSON.stringify({ invented: true }));
+  const gates = { gatePicker, mainBundle: join(root, 'out/main/index.js'), settingsFile, firstFile: files[firstPick] ?? null };
+  writeFileSync(stub, `(${gateSettingsReads})(${JSON.stringify(gates)});\n`);
   const app = await electron.launch({
     args: ['-r', stub, root, '--use-mock-keychain'], cwd: root, timeout: 15_000,
     env: {
@@ -76,14 +124,24 @@ async function launchSettings(t, { command = 'settings', gatePicker = false } = 
   const main = await app.firstWindow({ timeout: 6000 });
   await main.waitForFunction(() => typeof window.attendwell?.runCommand === 'function', null, { timeout: 6000 });
   const settingsWindow = app.waitForEvent('window', { timeout: 6000 });
-  await main.evaluate((id) => window.attendwell.runCommand(id), command);
+  if (command === 'import-settings') await runMenu(app, 'Import Settings…');
+  else await main.evaluate(() => window.attendwell.runCommand('settings'));
   const page = await settingsWindow;
   page.setDefaultTimeout(6000);
   assert.deepEqual(await app.evaluate(({ BrowserWindow }) =>
     BrowserWindow.getAllWindows().map((window) => window.isVisible())), [false, false]);
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  return { app, main, page, errors, settingsFile };
+  return { app, main, page, errors, settingsFile, files };
+}
+
+async function runMenu(app, label) {
+  await app.evaluate(({ Menu, BrowserWindow }, label) => {
+    const item = Menu.getApplicationMenu().items.flatMap((menu) => menu.submenu?.items ?? [])
+      .find((entry) => entry.label === label);
+    if (!item?.enabled) throw new Error(`${label} must be available`);
+    item.click(item, BrowserWindow.getAllWindows()[0], {});
+  }, label);
 }
 
 const settingsRead = 'bridle-settings:view';
@@ -92,14 +150,20 @@ const refusal = 'Fictional IPC refusal';
 const retry = (page) => page.getByRole('button', { name: 'Retry', exact: true });
 const generalSetting = (page) => page.getByText('Open the last workshop at launch', { exact: true });
 
-async function settle({ app, page }, channel, { index = 0, refused = false, patch, result } = {}) {
-  await app.evaluate(async (_electron, { channel, index, refused, refusal, patch, result }) => {
+async function settle({ app, page }, channel, { index = 0, refused = false, patch } = {}) {
+  await app.evaluate(async (_electron, { channel, index, refused, refusal, patch }) => {
     const read = await globalThis.settingsFixture.readAt(channel, index);
     if (refused) read.reject(new Error(refusal));
-    else if (result !== undefined) read.release(result);
-    else read.release(patch ? { ...await read.reply, ...patch } : await read.reply);
+    else {
+      try {
+        const value = await read.reply;
+        read.release(patch ? { ...value, ...patch } : value);
+      } catch (error) {
+        read.reject(error);
+      }
+    }
     await new Promise(setImmediate);
-  }, { channel, index, refused, refusal, patch, result });
+  }, { channel, index, refused, refusal, patch });
   await rendererTurn(page);
 }
 
@@ -143,36 +207,40 @@ test('a refused update snapshot leaves Settings usable and offers Retry in About
 
 const aboutSelected = (page) => page.locator('button[data-section="about"][aria-current="page"]');
 const picker = 'bridle-settings:importPreview';
+const apply = 'bridle-settings:importApply';
 const importFailed = (page) => page.getByRole('alert').filter({ hasText: /could not .*import/i });
-const refusedFile = {
-  fileName: 'fictional-wrong-file.json',
-  preview: {
-    changes: [], skipped: [], alreadyMatch: 0,
-    refused: { code: 'wrong-format', message: 'This is not a settings export' },
-  },
-};
+
+const importTrace = ({ app }) => app.evaluate(() => {
+  const { operations, pickerCalls, settingsWrites } = globalThis.settingsFixture;
+  return { operations, pickerCalls, settingsWrites };
+});
+
+async function assertReadOnly(window, before, attempts) {
+  assert.deepEqual(await importTrace(window), {
+    operations: Array(attempts).fill(picker), pickerCalls: attempts, settingsWrites: 0,
+  });
+  assert.deepEqual(readFileSync(window.settingsFile), before, 'Import Settings changed the fictional settings file before Apply');
+}
+
+async function chooseFile({ app, files }, file) {
+  await app.evaluate((_electron, path) => { globalThis.settingsFixture.nextFile = path; }, files[file]);
+}
 
 for (const outcome of ['cancelled', 'refused file', 'rejected IPC']) {
   test(`native import distinguishes ${outcome}`, async (t) => {
-    const window = await launchSettings(t, { command: 'import-settings', gatePicker: true });
-    const { app, page, errors, settingsFile } = window;
+    const window = await launchSettings(t, { command: 'import-settings', gatePicker: true, firstPick: outcome });
+    const { page, errors, settingsFile } = window;
     const before = readFileSync(settingsFile);
     await settle(window, updateRead);
     await settle(window, settingsRead);
-    await settle(window, picker, {
-      refused: outcome === 'rejected IPC',
-      result: outcome === 'refused file' ? refusedFile : undefined,
-    });
+    await settle(window, picker);
 
-    const operations = await app.evaluate(() => globalThis.settingsFixture.operations);
-    const unchanged = readFileSync(settingsFile).equals(before);
     t.diagnostic(JSON.stringify({
-      outcome, operations, settingsWriteCalls: operations.filter((channel) => channel !== picker).length, unchanged,
+      outcome, ...await importTrace(window), unchanged: readFileSync(settingsFile).equals(before),
       visibleAlert: await page.getByRole('alert').allTextContents(),
       dialogs: await page.getByRole('dialog').allTextContents(), retry: await retry(page).count(),
     }));
-    assert.deepEqual(operations, [picker]);
-    assert.equal(unchanged, true, 'Opening Import Settings changed the fictional settings file');
+    await assertReadOnly(window, before, 1);
     assert.equal(await page.getByRole('dialog').count(), outcome === 'refused file' ? 1 : 0);
     if (outcome === 'refused file') {
       assert.equal(await page.getByRole('dialog', { name: 'This file cannot be imported' }).isVisible(), true);
@@ -183,6 +251,90 @@ for (const outcome of ['cancelled', 'refused file', 'rejected IPC']) {
     const rejected = outcome === 'rejected IPC';
     assert.equal(await importFailed(page).isVisible(), rejected, 'Only a rejected picker IPC must explain the import failure');
     assert.equal(await retry(page).count(), rejected ? 1 : 0);
+    assert.deepEqual(errors, []);
+  });
+}
+
+test('native import Retry cancels quietly and a clean preview writes only after Apply', async (t) => {
+  const window = await launchSettings(t, { gatePicker: true });
+  const { app, page, errors, settingsFile } = window;
+  const before = readFileSync(settingsFile);
+  await settle(window, updateRead);
+  await settle(window, settingsRead);
+
+  await chooseFile(window, 'rejected IPC');
+  await runMenu(app, 'Import Settings…');
+  await settle(window, picker);
+  assert.equal(await importFailed(page).isVisible(), true);
+  await assertReadOnly(window, before, 1);
+
+  await retry(page).click(); // The stub has no selected file for this attempt.
+  await settle(window, picker, { index: 1 });
+  assert.equal(await page.getByRole('alert').count(), 0);
+  assert.equal(await retry(page).count(), 0);
+  assert.equal(await page.getByRole('dialog').count(), 0);
+  await assertReadOnly(window, before, 2);
+
+  await chooseFile(window, 'rejected IPC');
+  await runMenu(app, 'Import Settings…');
+  await settle(window, picker, { index: 2 });
+  assert.equal(await importFailed(page).isVisible(), true);
+  await assertReadOnly(window, before, 3);
+
+  await chooseFile(window, 'clean');
+  await retry(page).click();
+  await settle(window, picker, { index: 3 });
+  const preview = page.getByRole('dialog', { name: 'Import settings', exact: true });
+  t.diagnostic(JSON.stringify({ previewDialogs: await page.getByRole('dialog').allTextContents() }));
+  assert.equal(await preview.isVisible(), true);
+  assert.match(await preview.innerText(), /Open the last workshop at launch/);
+  assert.equal(await importFailed(page).count(), 0);
+  await assertReadOnly(window, before, 4);
+  t.diagnostic(JSON.stringify({ stage: 'before Apply', ...await importTrace(window) }));
+
+  await preview.getByRole('button', { name: 'Import 1 setting', exact: true }).click();
+  await page.locator('button[data-section="changes"][aria-current="page"]').waitFor();
+  await page.getByRole('button', { name: 'General', exact: true }).click();
+  await page.getByRole('switch', { name: 'Open the last workshop at launch', checked: true }).waitFor();
+  const saved = JSON.parse(readFileSync(settingsFile, 'utf8'));
+  assert.equal(saved.settings['general.openLastWorkshop'], true);
+  assert.equal(saved.changes.length, 1);
+  assert.equal(saved.changes[0].who.kind, 'import');
+  const trace = await importTrace(window);
+  assert.deepEqual(trace, { operations: [picker, picker, picker, picker, apply], pickerCalls: 4, settingsWrites: 1 });
+  t.diagnostic(JSON.stringify({ stage: 'after Apply', ...trace }));
+  assert.deepEqual(errors, []);
+});
+
+for (const outcome of ['clean', 'rejected IPC']) {
+  test(`the native About command supersedes an import reply with ${outcome}`, async (t) => {
+    const window = await launchSettings(t, { gatePicker: true });
+    const { app, page, errors, settingsFile } = window;
+    const before = readFileSync(settingsFile);
+    await settle(window, updateRead);
+    await settle(window, settingsRead);
+
+    await chooseFile(window, outcome);
+    await runMenu(app, 'Import Settings…');
+    const replyKind = await app.evaluate(async (_electron, picker) => {
+      const read = await globalThis.settingsFixture.readAt(picker, 0);
+      // Let main finish; the IPC reply to the renderer stays gated until after About opens.
+      return read.reply.then(
+        (picked) => picked && !picked.preview.refused ? 'clean' : 'unexpected preview',
+        () => 'rejected IPC',
+      );
+    }, picker);
+    assert.equal(replyKind, outcome);
+    await runMenu(app, 'About AttendWell');
+    await aboutSelected(page).waitFor();
+    await settle(window, picker);
+
+    assert.equal(await aboutSelected(page).isVisible(), true, 'The earlier import reply displaced About');
+    assert.equal(await page.getByRole('dialog').count(), 0, 'The earlier import reply opened a sheet');
+    assert.equal(await importFailed(page).count(), 0, 'The earlier import reply showed a stale failure');
+    assert.equal(await retry(page).count(), 0);
+    await assertReadOnly(window, before, 1);
+    t.diagnostic(JSON.stringify({ lateReply: outcome, section: 'about', ...await importTrace(window) }));
     assert.deepEqual(errors, []);
   });
 }
