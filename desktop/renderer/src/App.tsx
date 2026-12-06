@@ -1,7 +1,7 @@
 // The main window: first run, the workshops library, the Get started page, and the frame a workshop opens into. Every key and every
 // menu choice goes through one function, `run`, which reads the command registry; nothing here listens for a key on its own.
 import { dispatchKey } from '@app-patterns/commands';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { IDLE_CTX, registry, type CommandCtx, type ViewName } from '../../shared/commands.ts';
 import { buildRegister, stepSelection, SORT_ORDER, type Roster } from '../../shared/register-model.ts';
 import { repairsIn, sessionCtxOf, statusChip, type SessionSelection, type SessionView } from '../../shared/session-model.ts';
@@ -26,7 +26,8 @@ import { StatusBar } from './StatusBar.tsx';
 import { updateActionsFor } from './updateActions.ts';
 
 type Overlay = null | { kind: 'palette'; scope: 'all' | 'selection' } | { kind: 'switcher' } | { kind: 'cheat' } | { kind: 'new' } | { kind: 'add-person' } | { kind: 'pair' } | { kind: 'end' } | { kind: 'quit' } | { kind: 'revoke'; id: string } | { kind: 'rename'; id: string } | { kind: 'review' } | { kind: 'notes'; version: string; items: Array<{ title: string | null; text: string }> }
-  | { kind: 'names-paste' } | { kind: 'names-import'; view: NamesSheetView } | { kind: 'recovery' };
+  | { kind: 'names-paste'; id: number } | { kind: 'names-paste-written'; notice: string }
+  | { kind: 'names-import'; view: NamesSheetView } | { kind: 'recovery' };
 
 /** Who the quit sheet names: the one paired iPad by its name, otherwise "the iPad". */
 function quitDeviceLabel(sv: SessionView | null): string {
@@ -49,6 +50,7 @@ export function App(): JSX.Element {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [overlay, setOverlay] = useState<Overlay>(null);
+  const nextPasteId = useRef(0);
   const [searchTick, setSearchTick] = useState(0);
   const [sessionView, setSessionView] = useState<SessionView | null>(null);
   const sv = sessionView?.workshopId === sessionId ? sessionView : null;
@@ -209,14 +211,21 @@ export function App(): JSX.Element {
   }, [flash]);
   const closeSheet = useCallback((kind: 'names-close' | 'recovery-close') => { setOverlay(null); void api.sheetAct({ kind }); }, []);
   const previewPasteNames = useCallback((text: string) => api.sheetAct({ kind: 'names-paste', text }), []);
+  const submitNames = useCallback((token: string) => api.sheetAct({ kind: 'names-add', token }), []);
   const addNames = useCallback(async (token: string) => {
-    const r = await api.sheetAct({ kind: 'names-add', token });
+    const r = await submitNames(token);
     if (r.ok && r.value && 'source' in r.value && r.value.written) {
       closeSheet('names-close');
       flash(addedText(r.value.plan));
     }
     return r;
-  }, [closeSheet, flash]);
+  }, [submitNames, closeSheet, flash]);
+  // Close the register lease only after the owning Paste sheet accepts the write.
+  useLayoutEffect(() => {
+    if (overlay?.kind !== 'names-paste-written') return;
+    closeSheet('names-close');
+    flash(overlay.notice);
+  }, [overlay, closeSheet, flash]);
   /** From the library, the selected workshop opens first, so the list goes to the workshop on screen. */
   const withWorkshop = useCallback(async (then: () => void): Promise<void> => {
     if (view === 'library' && selectedId && !await open(selectedId)) return;
@@ -283,7 +292,7 @@ export function App(): JSX.Element {
       case 'checkin.reopen': setOverlay(null); void act({ kind: 'start' }); return;
       case 'export.csv': setOverlay(null); void exportCsv(); return;
       case 'review.email': setOverlay({ kind: 'review' }); return;
-      case 'names.paste': setOverlay(null); void withWorkshop(() => setOverlay({ kind: 'names-paste' })); return;
+      case 'names.paste': setOverlay(null); void withWorkshop(() => setOverlay({ kind: 'names-paste', id: ++nextPasteId.current })); return;
       case 'names.import': setOverlay(null); void withWorkshop(() => void chooseNamesFile()); return;
       case 'ipad.import-recovery': setOverlay({ kind: 'recovery' }); return;
       case 'workshop.open': setOverlay(null); if (selectedId) void open(selectedId); return;
@@ -415,7 +424,9 @@ export function App(): JSX.Element {
       ) : null}
       {overlay?.kind === 'review' && sv?.roster ? <ReviewSheet roster={sv.roster as Roster} onClose={() => setOverlay(null)} onCopy={() => void act({ kind: 'copy', what: 'review-bcc' }, 'Bcc list copied')} /> : null}
       {overlay?.kind === 'names-paste' ? (
-        <PasteNamesSheet onPreview={previewPasteNames} onAdd={addNames} onClose={() => closeSheet('names-close')} />
+        <PasteNamesSheet key={overlay.id} onPreview={previewPasteNames} onAdd={submitNames}
+          onWritten={(plan) => setOverlay((current) => current === overlay ? { kind: 'names-paste-written', notice: addedText(plan) } : current)}
+          onClose={() => closeSheet('names-close')} />
       ) : null}
       {overlay?.kind === 'names-import' ? (
         <ImportNamesSheet initial={overlay.view} onMap={(mapping) => api.sheetAct({ kind: 'names-map', mapping })} onUpdateBookings={(on) => api.sheetAct({ kind: 'names-update-bookings', on })} onAdd={addNames} onClose={() => closeSheet('names-close')} />
