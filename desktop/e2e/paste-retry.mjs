@@ -124,3 +124,143 @@ for (const [outcome, message] of [['refusal', refusal], ['rejection', rejectedPr
     assert.deepEqual(errors, [], 'The renderer must handle the rejection');
   });
 }
+
+const pendingPreview = (sheet) => sheet.getByRole('status').filter({ hasText: 'Updating preview…' });
+const addCalls = (app) => app.evaluate(() => globalThis.pasteFixture.adds);
+
+test('editing while Retry preview is pending retires the older success', async (t) => {
+  const ui = await launchPaste(t);
+  const { app, sheet, input, add, retry, errors } = ui;
+  await input.fill(names);
+  await waitForPreview(app, 0, names);
+  await answerPreview(ui, 0, 'refusal');
+  await retry.click();
+  await waitForPreview(app, 1, names);
+
+  const edited = `${names}\nTaylor Example`;
+  await input.fill(edited);
+  await waitForPreview(app, 2, edited);
+  await answerPreview(ui, 1);
+  assert.equal(await input.inputValue(), edited);
+  assert.equal(await pendingPreview(sheet).isVisible(), true, 'The earlier success must leave the current attempt pending');
+  assert.equal(await add.isDisabled(), true);
+  assert.equal(await sheet.getByRole('alert').count(), 0);
+  assert.deepEqual(await addCalls(app), []);
+
+  await answerPreview(ui, 2);
+  assert.equal(await add.textContent(), 'Add 3 people');
+  assert.equal(await add.isEnabled(), true);
+  assert.deepEqual(errors, []);
+});
+
+test('closing Paste names while Retry preview is pending retires the old rejection', async (t) => {
+  const ui = await launchPaste(t);
+  const { app, sheet, input, add, retry, errors, open } = ui;
+  await input.fill(names);
+  await waitForPreview(app, 0, names);
+  await answerPreview(ui, 0, 'refusal');
+  await retry.click();
+  await waitForPreview(app, 1, names);
+  await sheet.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await sheet.waitFor({ state: 'detached' });
+
+  await open();
+  assert.equal(await input.inputValue(), '');
+  const replacement = 'Taylor Example';
+  await input.fill(replacement);
+  await waitForPreview(app, 2, replacement);
+  await answerPreview(ui, 1, 'rejection');
+  assert.equal(await pendingPreview(sheet).isVisible(), true);
+  assert.equal(await sheet.getByRole('alert').count(), 0);
+  assert.equal(await add.isDisabled(), true);
+  assert.deepEqual(await addCalls(app), []);
+
+  await answerPreview(ui, 2);
+  assert.equal(await add.textContent(), 'Add 1 person');
+  assert.equal(await add.isEnabled(), true);
+  assert.deepEqual(errors, []);
+});
+
+test('a valid same-text retry adds only its current preview and keeps no-change and duplicate states', async (t) => {
+  const ui = await launchPaste(t);
+  const { app, page, sheet, input, add, retry, errors } = ui;
+  const workshopId = await page.evaluate(async () => (await window.attendwell.sessionView()).workshopId);
+  assert.ok(workshopId);
+  await sheet.getByText('Paste a list to see who will be added.').waitFor();
+  assert.equal(await add.isDisabled(), true);
+
+  const withDuplicate = `${names}\nRiver Example, river@example.org`;
+  await input.fill(withDuplicate);
+  await waitForPreview(app, 0, withDuplicate);
+  await answerPreview(ui, 0);
+  assert.equal(await add.isEnabled(), true);
+
+  const alternate = 'Earlier Example';
+  await input.fill(alternate);
+  await waitForPreview(app, 1, alternate);
+  await input.fill(withDuplicate);
+  assert.equal(await add.isDisabled(), true, 'Returning to a previously previewed text must withdraw its old token');
+  await waitForPreview(app, 2, withDuplicate);
+  await answerPreview(ui, 1);
+  assert.equal(await add.isDisabled(), true);
+  await answerPreview(ui, 2, 'refusal');
+  assert.equal(await add.isDisabled(), true);
+  await retry.click();
+  await waitForPreview(app, 3, withDuplicate);
+  assert.equal(await input.inputValue(), withDuplicate);
+  assert.equal(await pendingPreview(sheet).isVisible(), true);
+  assert.equal(await sheet.getByRole('alert').count(), 0);
+  assert.equal(await retry.isVisible(), false);
+  assert.equal(await add.isDisabled(), true);
+  await add.evaluate((button) => button.click());
+  assert.deepEqual(await addCalls(app), []);
+
+  await answerPreview(ui, 3, 'rejection');
+  await sheet.getByText(rejectedPreview, { exact: true }).waitFor();
+  assert.equal(await add.isDisabled(), true);
+  assert.deepEqual(await addCalls(app), []);
+
+  await retry.click();
+  await waitForPreview(app, 4, withDuplicate);
+  assert.equal(await add.isDisabled(), true);
+  await answerPreview(ui, 4);
+  assert.equal(await pendingPreview(sheet).isVisible(), false);
+  await sheet.getByText('duplicate merged: River Example (same email)', { exact: true }).waitFor();
+  assert.equal(await add.textContent(), 'Add 2 people');
+  await add.click();
+  await sheet.waitFor({ state: 'detached' });
+
+  const actual = await app.evaluate((_electron, id) => {
+    const { previews, adds } = globalThis.pasteFixture;
+    const fake = globalThis.__attendwellFake;
+    return {
+      adds,
+      alternateToken: previews[1].answer.value.token,
+      retryToken: previews[4].answer.value.token,
+      people: fake.register(id).people.map(({ name }) => name).sort(),
+    };
+  }, workshopId);
+  assert.equal(await page.evaluate(async () => (await window.attendwell.sessionView()).workshopId), workshopId);
+  assert.ok(actual.retryToken);
+  assert.notEqual(actual.retryToken, actual.alternateToken);
+  assert.deepEqual(actual.adds, [actual.retryToken]);
+  assert.deepEqual(actual.people, ['Morgan Example', 'River Example']);
+
+  await page.getByRole('option').filter({ hasText: 'River Example' }).waitFor();
+  await app.evaluate(({ Menu, BrowserWindow }) => {
+    const paste = Menu.getApplicationMenu().items.find((menu) => menu.label === 'File')
+      ?.submenu.items.find((item) => item.label === 'Paste a name list…');
+    if (!paste?.enabled) throw new Error('Paste a name list must be available after adding names');
+    paste.click(paste, BrowserWindow.getAllWindows()[0], {});
+  });
+  await sheet.waitFor();
+  await input.fill(withDuplicate);
+  await waitForPreview(app, 5, withDuplicate);
+  await answerPreview(ui, 5);
+  await sheet.getByText('This list was already added. Adding it again changes nothing.', { exact: true }).waitFor();
+  assert.equal(await add.isDisabled(), true);
+  assert.equal(await retry.isVisible(), false);
+  await add.evaluate((button) => button.click());
+  assert.deepEqual(await addCalls(app), [actual.retryToken]);
+  assert.deepEqual(errors, []);
+});
