@@ -1,6 +1,6 @@
 // Run against the built app with a private scratch directory from agent-run.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
@@ -12,9 +12,11 @@ const scratch = resolve(process.argv[2]);
 const names = 'River Example, river@example.org\nMorgan Example';
 const refusal = 'The fictional register could not be read.';
 const rejectedPreview = 'The preview could not be loaded. Try again.';
+const unconfirmedAdd = 'Could not confirm whether the names were added. Retry the preview to check the register.';
+const emptyRegister = '{"participants":[],"conflicts":[]}';
 const previewDelay = 200;
 
-async function launchPaste(t, { controlledClock = false } = {}) {
+async function launchPaste(t, { controlledClock = false, holdFirstAdd = null } = {}) {
   const dir = mkdtempSync(join(scratch, 'aw-paste-'));
   const home = join(dir, 'home');
   const profile = join(dir, 'profile');
@@ -41,8 +43,12 @@ async function launchPaste(t, { controlledClock = false } = {}) {
   await page.locator('#wf-end').fill('23:00');
   await page.getByRole('button', { name: 'Create workshop' }).click();
   await page.getByRole('button', { name: 'Start check-in' }).waitFor();
+  const workshopId = await page.evaluate(async () => (await window.attendwell.sessionView()).workshopId);
+  assert.ok(workshopId);
+  const registerPath = join(registers, workshopId, 'register.json');
+  if (holdFirstAdd) writeFileSync(registerPath, emptyRegister);
 
-  await app.evaluate(({ BrowserWindow, ipcMain }) => {
+  await app.evaluate(({ BrowserWindow, ipcMain }, holdFirstAdd) => {
     if (BrowserWindow.getAllWindows().some((window) => window.isVisible())) throw new Error('Test window must be hidden');
     const channel = 'attendwell:session-action';
     const handle = ipcMain._invokeHandlers.get(channel);
@@ -50,10 +56,17 @@ async function launchPaste(t, { controlledClock = false } = {}) {
     const previews = [];
     const adds = [];
     const calls = [];
-    globalThis.pasteFixture = { previews, adds, calls };
+    const heldAdds = [];
+    globalThis.pasteFixture = { previews, adds, calls, heldAdds };
     ipcMain.removeHandler(channel);
     ipcMain.handle(channel, async (event, action) => {
-      if (action.kind === 'names-add') adds.push(action.token);
+      if (action.kind === 'names-add') {
+        adds.push(action.token);
+        if (holdFirstAdd && adds.length === 1) {
+          const answer = holdFirstAdd === 'after-write' ? await handle(event, action) : null;
+          return new Promise((resolve, reject) => heldAdds.push({ answer, resolve, reject }));
+        }
+      }
       if (action.kind === 'names-paste') calls.push({ kind: action.kind, text: action.text });
       if (action.kind === 'names-close') calls.push({ kind: action.kind });
       if (action.kind !== 'names-paste' || !action.text) return handle(event, action);
@@ -61,7 +74,7 @@ async function launchPaste(t, { controlledClock = false } = {}) {
       const answer = await handle(event, action);
       return new Promise((resolve, reject) => previews.push({ text: action.text, answer, resolve, reject }));
     });
-  });
+  }, holdFirstAdd);
 
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -81,7 +94,7 @@ async function launchPaste(t, { controlledClock = false } = {}) {
     await sheet.waitFor();
   };
   await open();
-  return { app, page, sheet, input, add, retry, open, errors };
+  return { app, page, sheet, input, add, retry, open, errors, workshopId, registerPath };
 }
 
 async function waitForPreview(app, index, text) {
@@ -108,6 +121,10 @@ async function deliverPreview(app, index, outcome) {
 
 async function answerPreview({ app, page }, index, outcome = 'success') {
   await deliverPreview(app, index, outcome);
+  await settleRenderer(page);
+}
+
+async function settleRenderer(page) {
   // Cross the same bridge and let the renderer commit the preceding answer.
   await page.evaluate(async () => {
     await window.attendwell.sessionView();
@@ -144,6 +161,111 @@ const pendingPreview = (sheet) => sheet.getByRole('status').filter({ hasText: 'U
 const addCalls = (app) => app.evaluate(() => globalThis.pasteFixture.adds);
 const pasteCall = (text) => ({ kind: 'names-paste', text });
 const closeCall = { kind: 'names-close' };
+
+async function showPastePreview(ui, index, text) {
+  await ui.input.fill(text);
+  await waitForPreview(ui.app, index, text);
+  await answerPreview(ui, index);
+  assert.equal(await ui.add.isEnabled(), true);
+}
+
+async function holdAdd({ app, add }) {
+  await add.click();
+  await expectMainAdd(app);
+  assert.equal(await add.isDisabled(), true, 'Add must be busy while the bridge holds its reply');
+}
+
+async function expectMainAdd(app) {
+  const deadline = Date.now() + 6000;
+  while (Date.now() < deadline) {
+    if (await app.evaluate(() => globalThis.pasteFixture.heldAdds.length === 1)) return;
+    await delay(25);
+  }
+  assert.fail('Main did not reach the Add reply barrier');
+}
+
+async function answerAdd({ app, page }, outcome) {
+  await app.evaluate(async (_electron, outcome) => {
+    const { answer, resolve, reject } = globalThis.pasteFixture.heldAdds[0];
+    if (outcome === 'rejection') reject(new Error('Fictional Add IPC rejection'));
+    else {
+      if (!answer?.ok || !answer.value.written) throw new Error('The real Add must have committed before releasing its reply');
+      resolve(answer);
+    }
+    await new Promise(setImmediate);
+  }, outcome);
+  await settleRenderer(page);
+}
+
+test('a rejected Add keeps pasted text and requires a fresh preview', async (t) => {
+  const ui = await launchPaste(t, { holdFirstAdd: 'before-write' });
+  const { app, sheet, input, add, retry, errors, registerPath } = ui;
+  await showPastePreview(ui, 0, names);
+  const before = readFileSync(registerPath, 'utf8');
+  assert.equal(before, emptyRegister);
+  await holdAdd(ui);
+  await answerAdd(ui, 'rejection');
+
+  const retained = await input.inputValue();
+  const alerts = await sheet.getByRole('alert').allTextContents();
+  const addDisabled = await add.isDisabled();
+  const after = readFileSync(registerPath, 'utf8');
+  t.diagnostic(JSON.stringify({ retained, alerts, addDisabled, errors, before, after }));
+  assert.equal(retained, names);
+  assert.equal(after, before);
+  assert.equal(addDisabled, true);
+  assert.ok(alerts.includes(unconfirmedAdd), 'Show the unconfirmed Add in the active sheet');
+  assert.deepEqual(errors, [], 'The renderer must handle the rejection');
+  assert.equal(await retry.isEnabled(), true);
+  await add.evaluate((button) => button.click());
+  assert.equal((await addCalls(app)).length, 1, 'The old preview must not submit another Add');
+
+  await retry.click();
+  await waitForPreview(app, 1, names);
+  assert.equal(await pendingPreview(sheet).isVisible(), true);
+  assert.equal(await add.isDisabled(), true);
+  await answerPreview(ui, 1);
+  assert.equal(await add.isEnabled(), true, 'The fresh preview must clear the old busy state');
+  assert.equal(await sheet.getByRole('alert').count(), 0);
+  assert.equal(readFileSync(registerPath, 'utf8'), before);
+});
+
+for (const outcome of ['rejection', 'success']) {
+  test(`an Add ${outcome} delivered after Cancel cannot affect the newly opened Paste sheet`, async (t) => {
+    const ui = await launchPaste(t, { holdFirstAdd: outcome === 'success' ? 'after-write' : 'before-write' });
+    const { app, sheet, input, add, errors, registerPath } = ui;
+    await showPastePreview(ui, 0, names);
+    await holdAdd(ui);
+    assert.equal(await input.inputValue(), names);
+    const before = readFileSync(registerPath, 'utf8');
+    assert.deepEqual(JSON.parse(before).participants.map(({ name }) => name).sort(),
+      outcome === 'success' ? ['Morgan Example', 'River Example'] : []);
+
+    await sheet.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await sheet.waitFor({ state: 'detached' });
+    await runMenu(app, 'File', 'Paste a name list…');
+    await sheet.waitFor();
+    assert.equal(await input.inputValue(), '');
+    const replacement = 'Taylor Example';
+    await showPastePreview(ui, 1, replacement);
+    const calls = await pasteCalls(ui);
+    assert.equal(calls.filter(({ kind }) => kind === 'names-close').length, 1);
+
+    await answerAdd(ui, outcome);
+    const openAfterReply = await sheet.isVisible();
+    const alerts = await sheet.getByRole('alert').allTextContents();
+    const after = readFileSync(registerPath, 'utf8');
+    t.diagnostic(JSON.stringify({ openAfterReply, alerts, errors, before, after }));
+    assert.equal(after, before);
+    assert.equal(openAfterReply, true, 'The retired Add must leave the replacement sheet open');
+    assert.equal(await input.inputValue(), replacement);
+    assert.equal(await add.isEnabled(), true);
+    assert.deepEqual(alerts, []);
+    assert.deepEqual(await pasteCalls(ui), calls, 'The retired Add must not send another close');
+    assert.equal((await addCalls(app)).length, 1);
+    assert.deepEqual(errors, [], 'A retired rejection must be handled too');
+  });
+}
 
 async function pasteCalls({ app, page }) {
   // An IPC round trip from the same renderer drains calls sent before the read.
