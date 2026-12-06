@@ -12,8 +12,9 @@ const scratch = resolve(process.argv[2]);
 const names = 'River Example, river@example.org\nMorgan Example';
 const refusal = 'The fictional register could not be read.';
 const rejectedPreview = 'The preview could not be loaded. Try again.';
+const previewDelay = 200;
 
-async function launchPaste(t) {
+async function launchPaste(t, { controlledClock = false } = {}) {
   const dir = mkdtempSync(join(scratch, 'aw-paste-'));
   const home = join(dir, 'home');
   const profile = join(dir, 'profile');
@@ -48,10 +49,13 @@ async function launchPaste(t) {
     if (!handle) throw new Error('Missing session action handler');
     const previews = [];
     const adds = [];
-    globalThis.pasteFixture = { previews, adds };
+    const calls = [];
+    globalThis.pasteFixture = { previews, adds, calls };
     ipcMain.removeHandler(channel);
     ipcMain.handle(channel, async (event, action) => {
       if (action.kind === 'names-add') adds.push(action.token);
+      if (action.kind === 'names-paste') calls.push({ kind: action.kind, text: action.text });
+      if (action.kind === 'names-close') calls.push({ kind: action.kind });
       if (action.kind !== 'names-paste' || !action.text) return handle(event, action);
       // Keep the real planner and tokens, with controlled delivery to the renderer.
       const answer = await handle(event, action);
@@ -65,8 +69,15 @@ async function launchPaste(t) {
   const input = sheet.locator('#names-text');
   const add = sheet.locator('button.primary');
   const retry = sheet.getByRole('button', { name: 'Retry preview', exact: true });
+  if (controlledClock) {
+    const now = Date.now();
+    await page.clock.install({ time: now });
+    await page.clock.pauseAt(now + 60_000);
+  }
   const open = async () => {
-    await page.getByRole('button', { name: 'Paste names…', exact: true }).click();
+    const button = page.getByRole('button', { name: 'Paste names…', exact: true });
+    if (controlledClock) await button.evaluate((element) => element.click());
+    else await button.click();
     await sheet.waitFor();
   };
   await open();
@@ -127,6 +138,35 @@ for (const [outcome, message] of [['refusal', refusal], ['rejection', rejectedPr
 
 const pendingPreview = (sheet) => sheet.getByRole('status').filter({ hasText: 'Updating preview…' });
 const addCalls = (app) => app.evaluate(() => globalThis.pasteFixture.adds);
+const pasteCall = (text) => ({ kind: 'names-paste', text });
+const closeCall = { kind: 'names-close' };
+
+async function pasteCalls({ app, page }) {
+  // An IPC round trip from the same renderer drains calls sent before the read.
+  await page.evaluate(() => window.attendwell.sessionView());
+  return app.evaluate(() => globalThis.pasteFixture.calls);
+}
+
+test('Cancel closes Paste names before a queued preview reaches main', async (t) => {
+  const ui = await launchPaste(t, { controlledClock: true });
+  const { page, sheet, input } = ui;
+  await page.clock.runFor(1);
+  await sheet.getByText('Paste a list to see who will be added.').waitFor();
+  assert.deepEqual(await pasteCalls(ui), [pasteCall('')]);
+
+  await input.fill(names);
+  assert.equal(await input.inputValue(), names);
+  assert.equal(await pendingPreview(sheet).isVisible(), true);
+  await page.clock.runFor(previewDelay - 1);
+  assert.deepEqual(await pasteCalls(ui), [pasteCall('')], 'The typed preview must still be queued');
+
+  await sheet.getByRole('button', { name: 'Cancel', exact: true }).evaluate((button) => button.click());
+  await sheet.waitFor({ state: 'detached' });
+  assert.deepEqual(await pasteCalls(ui), [pasteCall(''), closeCall], 'Main must receive names-close before advancing the clock');
+
+  await page.clock.runFor(previewDelay);
+  assert.deepEqual(await pasteCalls(ui), [pasteCall(''), closeCall], 'Cancel must prevent the retired preview from reaching main');
+});
 
 test('editing while Retry preview is pending retires the older success', async (t) => {
   const ui = await launchPaste(t);
