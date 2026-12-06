@@ -20,15 +20,16 @@ type Opened = { section: string; sheet?: SheetState; retryImport?: () => void; n
 
 type ReadPhase = 'loading' | 'failed';
 type ReadState<T> = { phase: ReadPhase } | { phase: 'ready'; value: T };
+const root = document.getElementById('root')!;
 
-function ReadStatus({ phase, loading, failure, onRetry }: {
-  phase: ReadPhase; loading: string; failure: string; onRetry: () => void;
+function ReadStatus({ phase, loading, failure, retryLabel, onRetry }: {
+  phase: ReadPhase; loading: string; failure: string; retryLabel: string; onRetry: () => void;
 }): JSX.Element {
   const failed = phase === 'failed';
   return (
     <div className="aw-row between">
       <p role={failed ? 'alert' : 'status'} className={failed ? 'aw-bad' : undefined}>{failed ? failure : loading}</p>
-      {failed && <button type="button" className="aw-btn" onClick={onRetry}>Retry</button>}
+      {failed && <button type="button" className="aw-btn" onClick={onRetry}>{retryLabel}</button>}
     </div>
   );
 }
@@ -40,7 +41,7 @@ function SettingsApp(): JSX.Element {
   const [opened, setOpened] = useState<Opened>({ section: 'general', n: 0 });
   const [seenAt, setSeenAt] = useState(() => Date.now());
   const [update, setUpdate] = useState<ReadState<UpdateSnapshot>>({ phase: 'loading' });
-  const retry = useRef<{ settings: () => void; update: () => void } | null>(null);
+  const requests = useRef<{ settings: () => void; update: () => void; importPick: SettingsBridge['importPick'] } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -48,24 +49,51 @@ function SettingsApp(): JSX.Element {
     let updateRevision = 0;
     let sectionRevision = 0;
 
-    const open = async (req: SectionRequest): Promise<void> => {
+    const settingsPane = () => root.querySelector<HTMLElement>('.aw-settings[data-section]');
+    const onManualSection = (changes: MutationRecord[]): void => {
+      if (changes.length === 0) return;
+      const pane = settingsPane();
+      const section = pane?.dataset.section;
+      if (!section || !changes.some((change) => change.target === pane)) return;
+      sectionRevision++;
+      setOpened((o) => ({ section, n: o.n }));
+    };
+    // SettingsWindow owns navigation. Its root reflects both sidebar and in-page section changes.
+    const sectionObserver = new MutationObserver(onManualSection);
+    sectionObserver.observe(root, { subtree: true, attributeFilter: ['data-section'] });
+    const syncSection = () => onManualSection(sectionObserver.takeRecords());
+
+    const pickImport = async (section: string, previewIn: 'pane' | 'window') => {
+      syncSection();
       const revision = ++sectionRevision;
-      const isCurrent = () => active && revision === sectionRevision;
-      setOpened((o) => ({ section: req.section, n: o.n + 1 }));
-      if (req.action !== 'import') return;
+      const isCurrent = () => {
+        syncSection();
+        return active && revision === sectionRevision;
+      };
+      setOpened((o) => o.retryImport || o.sheet ? { section, n: o.n } : o);
 
       try {
         const picked = await bridge.importPick();
-        if (!isCurrent() || !picked) return;
+        if (!isCurrent() || !picked) return null;
+        // An in-pane picker can open its own sheet and restore focus to its opener on Cancel.
+        if (previewIn === 'pane') return picked;
         const sheet: SheetState = { kind: picked.preview.refused ? 'refused' : 'import', fileName: picked.fileName, preview: picked.preview };
-        setOpened((o) => ({ section: req.section, sheet, n: o.n + 1 }));
+        setOpened((o) => ({ section, sheet, n: o.n + 1 }));
       } catch {
-        if (!isCurrent()) return;
+        if (!isCurrent()) return null;
         const retryImport = () => {
-          if (isCurrent()) void open(req);
+          if (isCurrent()) void pickImport(section, 'window');
         };
         setOpened((o) => ({ ...o, retryImport }));
       }
+      return null;
+    };
+
+    const open = (req: SectionRequest): void => {
+      syncSection();
+      setOpened((o) => ({ section: req.section, n: o.n + 1 }));
+      if (req.action === 'import') void pickImport(req.section, 'window');
+      else sectionRevision++;
     };
 
     const loadView = async (initial: boolean): Promise<void> => {
@@ -75,9 +103,10 @@ function SettingsApp(): JSX.Element {
         const value = await bridge.view();
         if (!active) return;
         if (revision === viewRevision) setView({ phase: 'ready', value });
-        // A live section request wins over any one-shot request returned with the view.
+        // A newer visit wins over any one-shot request returned with the view.
+        syncSection();
         if (value.request && sectionRevision === 0) {
-          void open(initial ? value.request : { section: value.request.section });
+          open(initial ? value.request : { section: value.request.section });
         }
       } catch {
         if (active && revision === viewRevision) setView({ phase: 'failed' });
@@ -99,12 +128,19 @@ function SettingsApp(): JSX.Element {
       viewRevision++;
       setView({ phase: 'ready', value });
     });
-    const offSection = bridge.onSection((req) => void open(req));
+    const offSection = bridge.onSection(open);
     const offUpdate = updatesApi.onChanged((value) => {
       updateRevision++;
       setUpdate({ phase: 'ready', value });
     });
-    retry.current = { settings: () => void loadView(false), update: () => void loadUpdate() };
+    requests.current = {
+      settings: () => void loadView(false),
+      update: () => void loadUpdate(),
+      importPick: () => {
+        const section = settingsPane()?.dataset.section;
+        return section ? pickImport(section, 'pane') : null;
+      },
+    };
 
     // Wait for Strict Mode's effect replay before consuming the initial section request.
     queueMicrotask(() => {
@@ -114,7 +150,8 @@ function SettingsApp(): JSX.Element {
     });
     return () => {
       active = false;
-      retry.current = null;
+      requests.current = null;
+      sectionObserver.disconnect();
       offChanged();
       offSection();
       offUpdate();
@@ -129,7 +166,7 @@ function SettingsApp(): JSX.Element {
         {title}
         <main className="aw-settings-startup">
           <div className="aw-card">
-            <ReadStatus phase={view.phase} loading="Loading settings…" failure="Could not load settings." onRetry={() => retry.current?.settings()} />
+            <ReadStatus phase={view.phase} loading="Loading settings…" failure="Could not load settings." retryLabel="Retry settings" onRetry={() => requests.current?.settings()} />
           </div>
         </main>
       </>
@@ -146,7 +183,7 @@ function SettingsApp(): JSX.Element {
           <p>Version {settings.appInfo.version}</p>
         </div>
       </div>
-      <ReadStatus phase={update.phase} loading="Loading update status…" failure="Could not load update status." onRetry={() => retry.current?.update()} />
+      <ReadStatus phase={update.phase} loading="Loading update status…" failure="Could not load update status." retryLabel="Retry update status" onRetry={() => requests.current?.update()} />
     </section>
   );
   const customPages: CustomPage[] = [{ id: 'connection', label: 'Connection', icon: 'globe', render: () => <ConnectionPage /> }];
@@ -156,7 +193,7 @@ function SettingsApp(): JSX.Element {
       {opened.retryImport && (
         <div className="aw-row between aw-settings-import-status">
           <p role="alert" className="aw-bad">Could not open or preview a settings file for import.</p>
-          <button type="button" className="aw-btn" onClick={opened.retryImport}>Retry</button>
+          <button type="button" className="aw-btn" onClick={opened.retryImport}>Retry import</button>
         </div>
       )}
       <SettingsWindow
@@ -167,7 +204,7 @@ function SettingsApp(): JSX.Element {
         registry={registry}
         menus={MENU_DECLS}
         appInfo={settings.appInfo}
-        actions={bridge}
+        actions={{ ...bridge, importPick: () => requests.current?.importPick() ?? null }}
         slots={settings.slots}
         rowHints={ROW_HINTS}
         customPages={customPages}
@@ -180,4 +217,4 @@ function SettingsApp(): JSX.Element {
   );
 }
 
-createRoot(document.getElementById('root')!).render(<StrictMode><SettingsApp /></StrictMode>);
+createRoot(root).render(<StrictMode><SettingsApp /></StrictMode>);
