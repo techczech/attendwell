@@ -4,7 +4,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { Result, SheetAnswer } from '../../shared/ipc.ts';
 import {
   addBlocked, addLabel, importTally, pasteTally, previewRows, recoveryLine, recoveryReason, resultText, sameNameText,
-  type NamesMapping, type NamesSheetView, type RecoverySheetView, type TallyLine,
+  type NamesMapping, type NamesPlan, type NamesSheetView, type RecoverySheetView, type TallyLine,
 } from '../../shared/names-model.ts';
 import { Icon } from './icons.tsx';
 import { Sheet } from './SessionSheets.tsx';
@@ -64,7 +64,7 @@ type PastePreview =
   | { kind: 'ready'; view: NamesSheetView | null };
 
 /** Paste names: one person per line, a live tally on the right, nothing written until Add. */
-export function PasteNamesSheet({ onPreview, onAdd, onClose }: { onPreview(text: string): Answer; onAdd(token: string): Answer; onClose(): void }): JSX.Element {
+export function PasteNamesSheet({ onPreview, onAdd, onWritten, onClose }: { onPreview(text: string): Answer; onAdd(token: string): Answer; onWritten(plan: NamesPlan | null): void; onClose(): void }): JSX.Element {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<PastePreview>({ kind: 'pending' });
   const [busy, setBusy] = useState(false);
@@ -102,13 +102,27 @@ export function PasteNamesSheet({ onPreview, onAdd, onClose }: { onPreview(text:
     if (busy || !view?.token || view.error || addBlocked(view.plan)) return;
     const request = revision.current;
     setBusy(true);
-    const r = await onAdd(view.token);
-    setBusy(false);
+    let result: Result<SheetAnswer> | null;
+    try {
+      result = await onAdd(view.token);
+    } catch {
+      result = null;
+    }
     if (request !== revision.current) return;
-    if (!r.ok) { setPreview({ kind: 'ready', view: { ...view, error: r.error } }); return; }
-    // The register changed after the preview. Main sent the new preview, with a note saying so.
-    const v = asNames(r);
-    if (v && !v.written) setPreview({ kind: 'ready', view: v });
+    setBusy(false);
+    if (result && !result.ok) {
+      setPreview({ kind: 'ready', view: { ...view, error: result.error } });
+      return;
+    }
+    const next = result && asNames(result);
+    if (!next) {
+      setPreview({ kind: 'failed', error: 'Could not confirm whether the names were added. Retry the preview to check the register.' });
+    } else if (next.written) {
+      onWritten(next.plan);
+    } else {
+      // Main supplied a fresh preview when the register changed during Add.
+      setPreview({ kind: 'ready', view: next });
+    }
   };
   const plan = view?.plan ?? null;
   return (
@@ -117,7 +131,7 @@ export function PasteNamesSheet({ onPreview, onAdd, onClose }: { onPreview(text:
       <div className="names-grid">
         <div className="field">
           <label htmlFor="names-text">One person per line. An email address after a comma is optional.</label>
-          <textarea id="names-text" className="paste mono" value={text} spellCheck={false} onChange={(e) => {
+          <textarea id="names-text" className="paste mono" value={text} readOnly={busy} spellCheck={false} onChange={(e) => {
             const input = e.target.value;
             setText(input);
             requestPreview(input, input ? 200 : 0);
